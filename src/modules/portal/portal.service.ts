@@ -654,12 +654,12 @@ export class PortalService {
       data: { status: 'EXPIRED' },
     }).catch(() => {});
 
-    // Export both unused remotely-issued vouchers (ISSUED) and active/redeemed passes
+    // Export both unused remotely-issued vouchers (GENERATED/ISSUED) and active/redeemed passes
     // so vouchers created or purchased from anywhere automatically work on LAN-only routers.
     const vouchers = await this.prisma.voucher.findMany({
       where: {
         venueId: venue.id,
-        status: { in: ['ISSUED', 'ACTIVE', 'REDEEMED'] },
+        status: { in: ['GENERATED', 'ISSUED', 'ACTIVE', 'REDEEMED'] },
         OR: [{ expiresAt: { gt: now } }, { expiresAt: null }],
       },
       include: { plan: true },

@@ -404,6 +404,24 @@ export class VouchersService {
     });
 
     await this.provisioningQueue.enqueue({ voucherId: voucher.id });
+
+    // Best-effort owner notification so mobile app receives real-time voucher redemption alert
+    try {
+      const db = this.prisma as any;
+      if (db.notification && voucher.venueId) {
+        const displayCode = voucher.displayCodeEnc || normalized;
+        await db.notification.create({
+          data: {
+            venueId: voucher.venueId,
+            type: 'VOUCHER',
+            title: `Voucher Redeemed: ${displayCode}`,
+            body: `Pass ${displayCode} was activated${mac ? ` on ${mac}` : ''}.`,
+            reference: `VOUCHER_REDEEMED:${voucher.id}`,
+          },
+        });
+      }
+    } catch (_) {}
+
     return { voucherId: voucher.id, planId: voucher.planId, status: 'redeemed' };
   }
 
