@@ -41,7 +41,7 @@ describe('Cloud Voucher Router Sync & Auto-Rejoin Parity', () => {
       expect.objectContaining({
         where: expect.objectContaining({
           venueId: 'venue-1',
-          status: { in: ['ISSUED', 'ACTIVE', 'REDEEMED'] },
+          status: { in: ['GENERATED', 'ISSUED', 'ACTIVE', 'REDEEMED'] },
         }),
       }),
     );
