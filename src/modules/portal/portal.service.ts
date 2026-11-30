@@ -464,8 +464,8 @@ export class PortalService {
         const { MikrotikAdapter } = await import('../mikrotik/mikrotik.adapter');
         const adapter = new MikrotikAdapter();
         const creds = {
-          username: process.env.MIKROTIK_API_USER || 'admin',
-          password: process.env.MIKROTIK_API_PASS || '',
+          username: targetRouter.username || process.env.MIKROTIK_API_USER || 'admin',
+          password: targetRouter.password ?? process.env.MIKROTIK_API_PASS ?? '',
         };
         const rows = await adapter.getActiveHotspotData(targetRouter.endpoint, creds);
         live = rows.find((r: any) =>
@@ -608,6 +608,30 @@ export class PortalService {
     );
   }
 
+  private static readonly VALID_ROUTER_PROFILES = new Set([
+    'default',
+    'profile_30m',
+    'profile_1h',
+    'profile_2h',
+    'profile_3h',
+    'profile_6h',
+    'profile_12h',
+    'profile_1d',
+    'profile_7d',
+    'profile_30d',
+    'profile_duo',
+    'profile_family',
+  ]);
+
+  private resolveRouterProfile(plan?: { rateLimit?: string | null; durationSeconds?: number | null; simultaneousDevices?: number | null } | null): string {
+    const raw = (plan?.rateLimit || '').trim();
+    if (raw === 'profile_24h') return 'profile_1d';
+    if (raw && PortalService.VALID_ROUTER_PROFILES.has(raw)) {
+      return raw;
+    }
+    return this.profileForDuration(plan?.durationSeconds || 3600, plan?.simultaneousDevices ?? 1);
+  }
+
   private profileForDuration(seconds: number, simultaneousDevices: number = 1): string {
     if (simultaneousDevices === 2) return 'profile_duo';
     if (simultaneousDevices > 2) return 'profile_family';
@@ -634,6 +658,189 @@ export class PortalService {
     return (value || '').replace(/["\\$\r\n]/g, '');
   }
 
+  /**
+   * Records a voucher login/rejoin event from a MikroTik captive portal or on-login hook.
+   * Atomically transitions GENERATED/ISSUED -> ACTIVE on first login, binds device MAC/IP,
+   * recalculates expiresAt = firstLoginAt + plan.durationSeconds, and creates a venue notification.
+   * Subsequent calls (auto-rejoins) preserve firstLoginAt/expiresAt without extending time.
+   */
+  async recordVoucherLogin(body: {
+    code: string;
+    mac?: string;
+    ip?: string;
+    venueId?: string;
+    venueSlug?: string;
+    routerId?: string;
+  }) {
+    const cleanCode = (body.code || '').trim().toUpperCase().replace(/\s+/g, '');
+    if (!cleanCode) {
+      throw new BadRequestException('Voucher code is required');
+    }
+
+    const { createHash } = await import('crypto');
+    const codeHash = createHash('sha256').update(cleanCode).digest('hex');
+
+    let venueFilter: { venueId?: string } = {};
+    if (body.venueId && body.venueId !== 'null' && body.venueId !== 'undefined') {
+      venueFilter = { venueId: body.venueId.trim() };
+    } else if (body.venueSlug && body.venueSlug !== 'null' && body.venueSlug !== 'undefined') {
+      const venue = await this.prisma.venue.findFirst({ where: { slug: body.venueSlug.trim().toLowerCase() } }).catch(() => null);
+      if (venue) venueFilter = { venueId: venue.id };
+    }
+
+    let voucher = await this.prisma.voucher.findFirst({
+      where: {
+        OR: [{ codeHash }, { displayCodeEnc: cleanCode }],
+        ...venueFilter,
+      },
+      include: { plan: true },
+    });
+
+    if (!voucher && Object.keys(venueFilter).length > 0) {
+      voucher = await this.prisma.voucher.findFirst({
+        where: { OR: [{ codeHash }, { displayCodeEnc: cleanCode }] },
+        include: { plan: true },
+      });
+    }
+
+    if (!voucher) {
+      return { ok: false, found: false, message: 'Voucher not found in cloud' };
+    }
+
+    const now = new Date();
+    const durationSec = voucher.plan?.durationSeconds || 3600;
+    const rawMac = (body.mac || '').trim().toUpperCase().replace(/-/g, ':');
+    const cleanMac = this.isGuestMac(rawMac) ? rawMac : null;
+    const cleanIp = (body.ip || '').trim() || null;
+
+    // Check if already expired or revoked
+    if (voucher.status === 'REVOKED' || voucher.status === 'CONSUMED') {
+      return { ok: false, found: true, expired: true, status: voucher.status };
+    }
+    const effectiveStart = voucher.firstLoginAt || voucher.redeemedAt;
+    const sessionExpiry = effectiveStart
+      ? new Date(effectiveStart.getTime() + durationSec * 1000)
+      : voucher.expiresAt;
+    if (
+      voucher.status === 'EXPIRED' ||
+      (sessionExpiry && sessionExpiry.getTime() <= now.getTime())
+    ) {
+      if (voucher.status !== 'EXPIRED') {
+        await this.prisma.voucher.update({
+          where: { id: voucher.id },
+          data: { status: 'EXPIRED', consumedAt: voucher.consumedAt || now },
+        }).catch(() => {});
+      }
+      return { ok: false, found: true, expired: true, status: 'EXPIRED' };
+    }
+
+    const isFirstLogin =
+      !voucher.firstLoginAt &&
+      (voucher.status === 'GENERATED' || voucher.status === 'ISSUED' || !voucher.redeemedAt);
+
+    const newFirstLoginAt = voucher.firstLoginAt || voucher.redeemedAt || now;
+    const newExpiresAt = isFirstLogin
+      ? new Date(newFirstLoginAt.getTime() + durationSec * 1000)
+      : (voucher.expiresAt && voucher.expiresAt.getTime() <= newFirstLoginAt.getTime() + durationSec * 1000
+          ? voucher.expiresAt
+          : new Date(newFirstLoginAt.getTime() + durationSec * 1000));
+
+    const updateData: any = {
+      status: 'ACTIVE',
+      firstLoginAt: newFirstLoginAt,
+      redeemedAt: voucher.redeemedAt || newFirstLoginAt,
+      expiresAt: newExpiresAt,
+    };
+    if (cleanMac) {
+      updateData.redeemedMac = cleanMac;
+      updateData.redeemedDeviceId = cleanMac;
+    }
+    if (cleanIp) {
+      updateData.redeemedIp = cleanIp;
+    }
+
+    const updated = await this.prisma.voucher.update({
+      where: { id: voucher.id },
+      data: updateData,
+      include: { plan: true },
+    });
+
+    // Best-effort ACTIVE session upsert when venue has a router
+    try {
+      const router = body.routerId
+        ? await this.prisma.router.findUnique({ where: { id: body.routerId } })
+        : await this.prisma.router.findFirst({ where: { venueId: updated.venueId }, orderBy: { lastSeen: 'desc' } });
+      if (router) {
+        const existingSession = await this.prisma.session.findFirst({
+          where: { voucherId: updated.id, status: 'ACTIVE' },
+        });
+        if (!existingSession) {
+          await this.prisma.session.create({
+            data: {
+              venueId: updated.venueId,
+              routerId: router.id,
+              voucherId: updated.id,
+              mac: cleanMac || updated.redeemedMac,
+              deviceId: cleanMac || updated.redeemedDeviceId,
+              ip: cleanIp || updated.redeemedIp,
+              startedAt: newFirstLoginAt,
+              expiresAt: newExpiresAt,
+              status: 'ACTIVE',
+            },
+          });
+        } else {
+          await this.prisma.session.update({
+            where: { id: existingSession.id },
+            data: {
+              ...(cleanMac ? { mac: cleanMac, deviceId: cleanMac } : {}),
+              ...(cleanIp ? { ip: cleanIp } : {}),
+              expiresAt: newExpiresAt,
+            },
+          });
+        }
+      }
+    } catch (_) {}
+
+    // Emit notification only on first activation (deduplicated)
+    if (isFirstLogin) {
+      try {
+        const db = this.prisma as any;
+        if (db.notification && updated.venueId) {
+          const refKey = `VOUCHER_IN_USE:${updated.displayCodeEnc || cleanCode}`;
+          const already = await db.notification.findFirst({
+            where: { venueId: updated.venueId, reference: refKey },
+          });
+          if (!already) {
+            await db.notification.create({
+              data: {
+                venueId: updated.venueId,
+                type: 'VOUCHER',
+                title: `Voucher In Use: ${updated.displayCodeEnc || cleanCode}`,
+                body: `Pass ${updated.displayCodeEnc || cleanCode} (${updated.plan?.name || 'Wi-Fi Pass'}) is now active${cleanMac ? ` on ${cleanMac}` : ''}${cleanIp ? ` (${cleanIp})` : ''}.`,
+                reference: refKey,
+              },
+            });
+          }
+        }
+      } catch (_) {}
+    }
+
+    const remainingSeconds = Math.max(0, Math.floor((newExpiresAt.getTime() - Date.now()) / 1000));
+    return {
+      ok: true,
+      found: true,
+      voucherCode: updated.displayCodeEnc || cleanCode,
+      password: updated.password || updated.displayCodeEnc || cleanCode,
+      status: updated.status,
+      firstLoginAt: newFirstLoginAt,
+      expiresAt: newExpiresAt,
+      remainingSeconds,
+      planName: updated.plan?.name || 'Wi-Fi Pass',
+      mac: updated.redeemedMac,
+      ip: updated.redeemedIp,
+    };
+  }
+
   async generateRouterSyncScript(venueSlug?: string, venueId?: string, format?: string) {
     const slug = venueSlug || 'flagship';
     const venue = venueId
@@ -646,16 +853,19 @@ export class PortalService {
     }
 
     const now = new Date();
+    // Sweep ALL past-due vouchers including ACTIVE and REDEEMED so expired passes
+    // are never re-synced back onto routers!
     await this.prisma.voucher.updateMany({
       where: {
+        venueId: venue.id,
         expiresAt: { lt: now },
-        status: { in: ['ISSUED', 'GENERATED'] },
+        status: { in: ['ISSUED', 'GENERATED', 'ACTIVE', 'REDEEMED'] },
       },
-      data: { status: 'EXPIRED' },
+      data: { status: 'EXPIRED', consumedAt: now },
     }).catch(() => {});
 
     // Export both unused remotely-issued vouchers (GENERATED/ISSUED) and active/redeemed passes
-    // so vouchers created or purchased from anywhere automatically work on LAN-only routers.
+    // so vouchers created or purchased from anywhere automatically work across ALL routers on this venue.
     const vouchers = await this.prisma.voucher.findMany({
       where: {
         venueId: venue.id,
@@ -667,66 +877,99 @@ export class PortalService {
       take: 250,
     });
 
+    // Recently expired/revoked vouchers (last 48h) so all routers in a multi-router venue
+    // cleanly purge them even if the voucher expired on a different MikroTik!
+    const cutoff48h = new Date(now.getTime() - 48 * 60 * 60 * 1000);
+    const expiredVouchers = await this.prisma.voucher.findMany({
+      where: {
+        venueId: venue.id,
+        status: { in: ['EXPIRED', 'REVOKED', 'CONSUMED'] },
+        OR: [
+          { consumedAt: { gte: cutoff48h } },
+          { expiresAt: { gte: cutoff48h, lt: now } },
+          { revokedAt: { gte: cutoff48h } },
+        ],
+      },
+      select: { displayCodeEnc: true },
+      take: 100,
+    }).catch(() => []);
+
     if (format === 'json') {
       return {
         venue: venue.name,
         slug: venue.slug,
         count: vouchers.length,
-        vouchers: vouchers.map((v) => ({
-          code: v.displayCodeEnc || v.id.slice(0, 8),
-          password: v.password || v.displayCodeEnc || v.id.slice(0, 8),
-          status: v.status,
-          mac: v.redeemedMac,
-          profile: v.plan?.rateLimit || this.profileForDuration(v.plan?.durationSeconds || 3600, v.plan?.simultaneousDevices),
-          durationSeconds: v.plan?.durationSeconds || 3600,
-          expiresAt: v.expiresAt,
-        })),
+        vouchers: vouchers.map((v) => {
+          const durSec = v.plan?.durationSeconds || 3600;
+          const remainingSec =
+            (v.status === 'ACTIVE' || v.status === 'REDEEMED') && v.expiresAt
+              ? Math.max(60, Math.floor((v.expiresAt.getTime() - now.getTime()) / 1000))
+              : durSec;
+          return {
+            code: v.displayCodeEnc || v.id.slice(0, 8),
+            password: v.password || v.displayCodeEnc || v.id.slice(0, 8),
+            status: v.status,
+            mac: v.redeemedMac,
+            profile: this.resolveRouterProfile(v.plan),
+            durationSeconds: remainingSec,
+            expiresAt: v.expiresAt,
+          };
+        }),
       };
     }
 
-    // Generate RouterOS Script (v6 & v7 compatible)
+    // Generate RouterOS Script (v6 & v7 compatible) — each command is error-isolated
+    // so one missing profile or duplicate entry NEVER aborts syncing the remaining vouchers!
     const commands: string[] = [
       `# ========================================================`,
       `# WavePass RouterOS Cloud Voucher Sync`,
       `# Venue: ${this.escapeRouterOs(venue.name)} (${this.escapeRouterOs(venue.slug)})`,
       `# Timestamp: ${now.toISOString()}`,
-      `# Total Cloud Vouchers (ISSUED/ACTIVE/REDEEMED): ${vouchers.length}`,
+      `# Active/Issued Cloud Vouchers: ${vouchers.length}`,
       `# ========================================================`,
-      `:do {`,
     ];
 
+    const activeCodes = new Set<string>();
     for (const v of vouchers) {
       const code = this.escapeRouterOs(v.displayCodeEnc || v.id.slice(0, 8));
       if (!code) continue;
+      activeCodes.add(code.toUpperCase());
       const password = this.escapeRouterOs(v.password || code);
-      const durSec = v.plan?.durationSeconds || 3600;
-      const durStr = this.formatDuration(durSec);
-      const prof = this.escapeRouterOs(
-        v.plan?.rateLimit || this.profileForDuration(durSec, v.plan?.simultaneousDevices),
-      );
+      const baseDurSec = v.plan?.durationSeconds || 3600;
+      const effectiveDurSec =
+        (v.status === 'ACTIVE' || v.status === 'REDEEMED') && v.expiresAt
+          ? Math.max(60, Math.floor((v.expiresAt.getTime() - now.getTime()) / 1000))
+          : baseDurSec;
+      const durStr = this.formatDuration(effectiveDurSec);
+      const prof = this.escapeRouterOs(this.resolveRouterProfile(v.plan));
       const dataLimitParam = v.plan?.dataLimitBytes && Number(v.plan.dataLimitBytes) > 0
         ? ` limit-bytes-total=${Number(v.plan.dataLimitBytes)}`
         : '';
       const isSingle = (v.plan?.simultaneousDevices ?? 1) === 1;
-      const cleanMac = v.redeemedMac ? this.escapeRouterOs(v.redeemedMac.toUpperCase()) : '';
+      const cleanMac = v.redeemedMac && this.isGuestMac(v.redeemedMac)
+        ? this.escapeRouterOs(v.redeemedMac.toUpperCase())
+        : '';
       const macParam = isSingle && cleanMac ? ` mac-address="${cleanMac}"` : '';
+      // Fallback to profile="default" if the named profile doesn't exist on this router yet
       commands.push(
-        `  :if ([:len [/ip hotspot user find name="${code}"]] = 0) do={ /ip hotspot user add name="${code}" password="${password}" profile="${prof}" limit-uptime=${durStr}${dataLimitParam}${macParam} comment="WavePass Cloud Sync" }`,
+        `:do { :if ([:len [/ip hotspot user find name="${code}"]] = 0) do={ :local p "${prof}"; :if ([:len [/ip hotspot user profile find name=$p]] = 0) do={ :set p "default"; }; /ip hotspot user add name="${code}" password="${password}" profile=$p limit-uptime=${durStr}${dataLimitParam}${macParam} comment="WavePass Cloud Sync" } } on-error={}`,
       );
-      if (cleanMac && (v.status === 'ACTIVE' || v.status === 'REDEEMED')) {
-        // Use unified "WP:<code>" comment prefix matching on-login & wavepass-cleanup
-        commands.push(
-          `  :if ([:len [/ip hotspot ip-binding find mac-address="${cleanMac}"]] = 0) do={ /ip hotspot ip-binding add mac-address="${cleanMac}" type=bypassed comment="WP:${code}" }`,
-        );
-      }
     }
 
-    // Only purge orphaned WavePass-managed bypassed bindings ("WP:" prefix) whose hotspot user is gone
+    // Purge recently expired/revoked vouchers from hardware across all venue routers
+    for (const ev of expiredVouchers) {
+      const code = this.escapeRouterOs(ev.displayCodeEnc || '');
+      if (!code || activeCodes.has(code.toUpperCase())) continue;
+      commands.push(
+        `:do { :if ([:len [/ip hotspot user find name="${code}"]] > 0) do={ /ip hotspot active remove [find user="${code}"]; /ip hotspot cookie remove [find user="${code}"]; /ip hotspot user remove [find name="${code}"]; /ip hotspot ip-binding remove [find comment="WP:${code}"]; /system scheduler remove [find name="exp_${code}"]; } } on-error={}`,
+      );
+    }
+
+    // Purge any legacy WavePass-managed bypassed bindings ("WP:" prefix) so active sessions & uptime track cleanly
     commands.push(
-      `  :foreach b in=[/ip hotspot ip-binding find type=bypassed] do={ :local bc [/ip hotspot ip-binding get $b comment]; :if ([:len $bc] > 3 && [:pick $bc 0 3] = "WP:") do={ :local bu [:pick $bc 3 [:len $bc]]; :if ([:len [/ip hotspot user find name=$bu]] = 0) do={ /ip hotspot ip-binding remove $b; } } };`,
+      `:do { :foreach b in=[/ip hotspot ip-binding find type=bypassed] do={ :local bc [/ip hotspot ip-binding get $b comment]; :if ([:len $bc] > 3 && [:pick $bc 0 3] = "WP:") do={ :local bu [:pick $bc 3 [:len $bc]]; :if ([:len [/ip hotspot user find name=$bu]] = 0) do={ /ip hotspot ip-binding remove $b; } } } } on-error={}`,
     );
 
-    commands.push(`} on-error={ :log warning "WavePass cloud voucher sync partial error" }`);
     return commands.join('\n');
   }
 
@@ -1099,6 +1342,7 @@ export class PortalService {
         found: true,
         voucherCode: code,
         username: code,
+        password: v.password || code,
         planName: v.plan?.name || fallbackPlanName || 'Active Plan',
         expiresAt: expDate,
         remainingSeconds: Math.max(0, Math.floor((expTime - Date.now()) / 1000)),
@@ -1118,18 +1362,21 @@ export class PortalService {
             { redeemedMac: altMac },
             { redeemedDeviceId: effectiveMac },
           ],
-          status: { in: ['ACTIVE', 'REDEEMED'] },
+          status: { in: ['ACTIVE', 'REDEEMED', 'GENERATED', 'ISSUED'] },
           ...venueFilter,
         },
         include: { plan: true },
-        orderBy: { redeemedAt: 'desc' },
-        take: 3,
+        orderBy: [{ redeemedAt: 'desc' }, { issuedAt: 'desc' }],
+        take: 5,
       });
 
       const now = Date.now();
       for (const v of activeVouchers) {
         const durMs = (v.plan?.durationSeconds || 3600) * 1000;
-        const exp = v.expiresAt ? v.expiresAt.getTime() : (v.redeemedAt ? v.redeemedAt.getTime() + durMs : 0);
+        const startTime = v.firstLoginAt?.getTime() || v.redeemedAt?.getTime();
+        const exp = startTime
+          ? Math.min(v.expiresAt ? v.expiresAt.getTime() : startTime + durMs, startTime + durMs)
+          : (v.expiresAt ? v.expiresAt.getTime() : 0);
         if (exp > now) {
           return returnFoundVoucher(v);
         }
@@ -1178,9 +1425,12 @@ export class PortalService {
         include: { plan: true },
       });
 
-      if (v) {
+      if (v && v.status !== 'EXPIRED' && v.status !== 'REVOKED' && v.status !== 'CONSUMED') {
         const durMs = (v.plan?.durationSeconds || 3600) * 1000;
-        const exp = v.expiresAt ? v.expiresAt.getTime() : (v.redeemedAt ? v.redeemedAt.getTime() + durMs : Date.now() + durMs);
+        const startTime = v.firstLoginAt?.getTime() || v.redeemedAt?.getTime();
+        const exp = startTime
+          ? Math.min(v.expiresAt ? v.expiresAt.getTime() : startTime + durMs, startTime + durMs)
+          : (v.expiresAt ? v.expiresAt.getTime() : Date.now() + durMs);
         if (exp > Date.now()) {
           return returnFoundVoucher(v);
         }

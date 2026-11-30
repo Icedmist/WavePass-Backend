@@ -166,6 +166,7 @@ export class VouchersService {
       directMode?: boolean | string;
       createdAt?: string | Date;
       expiresAt?: string | Date;
+      usedAt?: string | Date;
       mac?: string;
       ip?: string;
     }>;
@@ -189,9 +190,29 @@ export class VouchersService {
       const isSold = item.sold === true;
       const soldAt = item.soldAt ? new Date(item.soldAt) : (isSold ? new Date() : null);
       const expiresAt = item.expiresAt ? new Date(item.expiresAt) : null;
+      const usedAt = item.usedAt ? new Date(item.usedAt) : null;
       const directModeStr = item.directMode ? String(item.directMode) : null;
+      const rawStatus = (item.status || '').trim().toUpperCase();
+      const mappedStatus: 'EXPIRED' | 'ACTIVE' | 'REVOKED' | 'ISSUED' | null =
+        rawStatus === 'EXPIRED' || rawStatus === 'CONSUMED'
+          ? 'EXPIRED'
+          : rawStatus === 'REVOKED'
+            ? 'REVOKED'
+            : rawStatus === 'IN_USE' || rawStatus === 'ACTIVE' || rawStatus === 'REDEEMED'
+              ? 'ACTIVE'
+              : rawStatus === 'UNUSED' || rawStatus === 'ISSUED' || rawStatus === 'GENERATED'
+                ? 'ISSUED'
+                : null;
+      const cleanMac =
+        item.mac && /^([0-9A-Fa-f]{2}[:-]){5}([0-9A-Fa-f]{2})$/.test(item.mac.trim())
+          ? item.mac.trim().toUpperCase().replace(/-/g, ':')
+          : null;
+      const cleanIp = item.ip && item.ip.trim() && item.ip.trim() !== '—' ? item.ip.trim() : null;
 
-      const existing = await this.prisma.voucher.findUnique({ where: { codeHash } });
+      const existing = await this.prisma.voucher.findUnique({
+        where: { codeHash },
+        include: { plan: true },
+      });
       if (existing) {
         const updateData: any = {};
         if (item.password && !existing.password) updateData.password = item.password;
@@ -201,8 +222,43 @@ export class VouchersService {
         }
         if (item.source && !existing.source) updateData.source = item.source;
         if (directModeStr && directModeStr !== existing.directMode) updateData.directMode = directModeStr;
-        if (item.status && item.status.toUpperCase() === 'EXPIRED' && existing.status !== 'EXPIRED') {
+        if (cleanMac && !existing.redeemedMac) {
+          updateData.redeemedMac = cleanMac;
+          updateData.redeemedDeviceId = cleanMac;
+        }
+        if (cleanIp && !existing.redeemedIp) {
+          updateData.redeemedIp = cleanIp;
+        }
+
+        // Monotonic status transitions: GENERATED/ISSUED -> ACTIVE/REDEEMED -> EXPIRED/REVOKED
+        const isTerminal =
+          existing.status === 'EXPIRED' ||
+          existing.status === 'REVOKED' ||
+          existing.status === 'CONSUMED';
+
+        if (mappedStatus === 'EXPIRED' && existing.status !== 'EXPIRED') {
           updateData.status = 'EXPIRED';
+          updateData.consumedAt = existing.consumedAt || new Date();
+        } else if (mappedStatus === 'REVOKED' && existing.status !== 'REVOKED') {
+          updateData.status = 'REVOKED';
+          updateData.revokedAt = existing.revokedAt || new Date();
+        } else if (mappedStatus === 'ACTIVE' && !isTerminal) {
+          const durationSec = item.durationSeconds || existing.plan?.durationSeconds || 3600;
+          const startDt = existing.firstLoginAt || usedAt || existing.redeemedAt || new Date();
+          const computedExp = new Date(startDt.getTime() + durationSec * 1000);
+          if (computedExp.getTime() <= Date.now()) {
+            updateData.status = 'EXPIRED';
+            updateData.consumedAt = existing.consumedAt || computedExp;
+          } else {
+            if (existing.status === 'GENERATED' || existing.status === 'ISSUED') {
+              updateData.status = 'ACTIVE';
+            }
+          }
+          if (!existing.firstLoginAt) updateData.firstLoginAt = startDt;
+          if (!existing.redeemedAt) updateData.redeemedAt = startDt;
+          if (!existing.expiresAt || existing.expiresAt.getTime() > computedExp.getTime()) {
+            updateData.expiresAt = computedExp;
+          }
         }
 
         if (Object.keys(updateData).length > 0) {
@@ -233,6 +289,12 @@ export class VouchersService {
 
         if (!planId) continue;
 
+        const effectiveStart = mappedStatus === 'ACTIVE' ? (usedAt || new Date()) : null;
+        const effectiveExp =
+          mappedStatus === 'ACTIVE' && effectiveStart && item.durationSeconds
+            ? new Date(effectiveStart.getTime() + item.durationSeconds * 1000)
+            : expiresAt;
+
         await this.prisma.voucher.create({
           data: {
             venueId: params.venueId,
@@ -240,12 +302,18 @@ export class VouchersService {
             codeHash,
             displayCodeEnc: code,
             password: item.password || null,
-            status: item.status?.toUpperCase() === 'EXPIRED' ? 'EXPIRED' : 'ISSUED',
+            status: mappedStatus || 'ISSUED',
             sold: isSold,
             soldAt,
             source: item.source || 'pos',
             directMode: directModeStr,
-            expiresAt,
+            expiresAt: effectiveExp,
+            firstLoginAt: effectiveStart,
+            redeemedAt: effectiveStart,
+            redeemedMac: cleanMac,
+            redeemedDeviceId: cleanMac,
+            redeemedIp: cleanIp,
+            consumedAt: mappedStatus === 'EXPIRED' ? new Date() : null,
             issuedAt: item.createdAt ? new Date(item.createdAt) : new Date(),
           },
         }).catch(() => {});
@@ -279,16 +347,27 @@ export class VouchersService {
   }
 
   /**
-   * Lazily flip past-due vouchers to EXPIRED (same pattern as sweepExpiredCodes in admin.service.ts).
+   * Lazily flip past-due vouchers to EXPIRED across ALL non-terminal states
+   * (GENERATED, ISSUED, ACTIVE, REDEEMED) and mark expired sessions accordingly.
    */
   async sweepExpiredVouchers() {
+    const now = new Date();
     try {
       await this.prisma.voucher.updateMany({
         where: {
-          expiresAt: { lt: new Date() },
-          status: { in: ['ISSUED', 'GENERATED'] },
+          expiresAt: { lt: now },
+          status: { in: ['ISSUED', 'GENERATED', 'ACTIVE', 'REDEEMED'] },
         },
-        data: { status: 'EXPIRED' },
+        data: { status: 'EXPIRED', consumedAt: now },
+      });
+    } catch {}
+    try {
+      await this.prisma.session.updateMany({
+        where: {
+          expiresAt: { lt: now },
+          status: 'ACTIVE',
+        },
+        data: { status: 'EXPIRED', endedAt: now },
       });
     } catch {}
   }
@@ -388,12 +467,22 @@ export class VouchersService {
         throw new ConflictException('Voucher already redeemed');
       }
 
+      const now = new Date();
+      let planDurationSec = 3600;
+      try {
+        const plan = await tx.plan.findUnique({ where: { id: v.planId }, select: { durationSeconds: true } });
+        if (plan?.durationSeconds) planDurationSec = plan.durationSeconds;
+      } catch (_) {}
+      const sessionExpiry = new Date(now.getTime() + planDurationSec * 1000);
+
       const updated = await tx.voucher.updateMany({
         where: { codeHash: v.codeHash, status: v.status }, // optimistic guard — fails if status changed under us
         data: {
           status: 'REDEEMED',
-          redeemedAt: new Date(),
-          redeemedDeviceId: ctx.deviceId,
+          redeemedAt: now,
+          firstLoginAt: v.firstLoginAt || now,
+          expiresAt: sessionExpiry,
+          redeemedDeviceId: ctx.deviceId || mac,
           redeemedIp: ctx.ip,
           redeemedMac: mac,
         },

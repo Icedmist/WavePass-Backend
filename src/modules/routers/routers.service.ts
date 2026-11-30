@@ -44,16 +44,22 @@ export class RoutersService {
     return this.createRouter(dto);
   }
 
-  async createRouter(dto: CreateRouterDto) {
-    const existing = await this.prisma.router.findFirst({
-      where: {
-        venueId: dto.venueId,
-        OR: [
-          { endpoint: dto.endpoint },
-          { name: dto.name },
-        ],
-      },
-    });
+  async createRouter(dto: CreateRouterDto & { id?: string }) {
+    // Support multi-MikroTik per venue: only deduplicate when an explicit id matches
+    // or when BOTH endpoint AND name match an existing router on this venue.
+    let existing: any = null;
+    if (dto.id) {
+      existing = await this.prisma.router.findUnique({ where: { id: dto.id } });
+    }
+    if (!existing) {
+      existing = await this.prisma.router.findFirst({
+        where: {
+          venueId: dto.venueId,
+          endpoint: dto.endpoint,
+          name: dto.name,
+        },
+      });
+    }
 
     if (existing) {
       const updated = await this.prisma.router.update({
@@ -62,7 +68,7 @@ export class RoutersService {
           name: dto.name,
           endpoint: dto.endpoint,
           connectionMode: dto.connectionMode,
-          rosVersion: dto.rosVersion,
+          rosVersion: dto.rosVersion ?? existing.rosVersion,
           localIp: dto.localIp !== undefined ? dto.localIp : existing.localIp,
           username: dto.username !== undefined ? dto.username : existing.username,
           password: dto.password !== undefined ? dto.password : existing.password,
@@ -85,7 +91,8 @@ export class RoutersService {
         username: dto.username,
         password: dto.password,
         tunnelEndpoint: dto.tunnelEndpoint,
-        status: RouterStatus.OFFLINE,
+        status: RouterStatus.ONLINE,
+        lastSeen: new Date(),
       },
     });
 
@@ -94,10 +101,36 @@ export class RoutersService {
     return router;
   }
 
+  async updateRouter(id: string, dto: Partial<CreateRouterDto>) {
+    const existing = await this.getRouterById(id);
+    return this.prisma.router.update({
+      where: { id },
+      data: {
+        name: dto.name !== undefined ? dto.name : existing.name,
+        endpoint: dto.endpoint !== undefined ? dto.endpoint : existing.endpoint,
+        connectionMode: dto.connectionMode !== undefined ? dto.connectionMode : existing.connectionMode,
+        rosVersion: dto.rosVersion !== undefined ? dto.rosVersion : existing.rosVersion,
+        localIp: dto.localIp !== undefined ? dto.localIp : existing.localIp,
+        username: dto.username !== undefined ? dto.username : existing.username,
+        password: dto.password !== undefined ? dto.password : existing.password,
+        tunnelEndpoint: dto.tunnelEndpoint !== undefined ? dto.tunnelEndpoint : existing.tunnelEndpoint,
+      },
+    });
+  }
+
+  async deleteRouter(id: string) {
+    await this.getRouterById(id);
+    // Clean up dependent jobs/sessions safely if present before deleting router
+    await this.prisma.routerJob.deleteMany({ where: { routerId: id } }).catch(() => {});
+    await this.prisma.session.deleteMany({ where: { routerId: id } }).catch(() => {});
+    await this.prisma.router.delete({ where: { id } });
+    return { ok: true, id };
+  }
+
   async testRouter(id: string) {
     const router = await this.getRouterById(id);
-    const user = process.env.MIKROTIK_API_USER || 'admin';
-    const pass = process.env.MIKROTIK_API_PASS || '';
+    const user = router.username || process.env.MIKROTIK_API_USER || 'admin';
+    const pass = router.password ?? process.env.MIKROTIK_API_PASS ?? '';
 
     const isPrivateLan =
       !router.endpoint.includes('tunnel') &&
@@ -128,8 +161,8 @@ export class RoutersService {
 
   async getHealth(id: string) {
     const router = await this.getRouterById(id);
-    const user = process.env.MIKROTIK_API_USER || 'admin';
-    const pass = process.env.MIKROTIK_API_PASS || '';
+    const user = router.username || process.env.MIKROTIK_API_USER || 'admin';
+    const pass = router.password ?? process.env.MIKROTIK_API_PASS ?? '';
 
     const isPrivateLan =
       !router.endpoint.includes('tunnel') &&
@@ -188,8 +221,8 @@ export class RoutersService {
 
   async rebootRouter(id: string) {
     const router = await this.getRouterById(id);
-    const user = process.env.MIKROTIK_API_USER || 'admin';
-    const pass = process.env.MIKROTIK_API_PASS || '';
+    const user = router.username || process.env.MIKROTIK_API_USER || 'admin';
+    const pass = router.password ?? process.env.MIKROTIK_API_PASS ?? '';
     const success = await this.mikrotik.rebootRouter(router.endpoint, { username: user, password: pass });
     return {
       ok: success,
@@ -229,7 +262,8 @@ export class RoutersService {
 /ip hotspot profile add name="wavepass-profile" \\
   hotspot-address=10.5.50.1 \\
   dns-name="login.nexawavepass.com" \\
-  login-by=mac,mac-cookie,http-chap,http-pap \\
+  login-by=mac-cookie,cookie,http-chap,http-pap \\
+  http-cookie-lifetime=3d \\
   login-page="${frontendUrl}/portal"
 
 # 2. HotSpot Server Instance
@@ -266,12 +300,14 @@ add comment="Paystack Checkout Co (HTTPS)" dst-host="*.paystack.co" action=accep
 add comment="Paystack API (HTTPS)" dst-host="api.paystack.co" action=accept
 add comment="Paystack Checkout UI (HTTPS)" dst-host="checkout.paystack.com" action=accept
 
-# 4. Standard & Multi-Device User Profiles with Rate Limiting (Mikhmon Parity)
-/ip hotspot user profile add name="profile_1h" session-timeout=1h keepalive-timeout=2m shared-users=1 status-autorefresh=1m rate-limit="10M/5M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 1-Hour Tier"
-/ip hotspot user profile add name="profile_12h" session-timeout=12h keepalive-timeout=2m shared-users=1 status-autorefresh=1m rate-limit="15M/5M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 12-Hour Tier"
-/ip hotspot user profile add name="profile_1d" session-timeout=1d keepalive-timeout=2m shared-users=1 status-autorefresh=1m rate-limit="20M/10M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 24-Hour Tier"
-/ip hotspot user profile add name="profile_duo" session-timeout=1d keepalive-timeout=2m shared-users=2 status-autorefresh=1m rate-limit="15M/5M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass Duo Tier (2 Devices)"
-/ip hotspot user profile add name="profile_family" session-timeout=1d keepalive-timeout=2m shared-users=5 status-autorefresh=1m rate-limit="25M/10M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass Family Tier (5 Devices)"
+# 4. Standard & Multi-Device User Profiles with Rate Limiting & Auto-Rejoin (Mikhmon Parity)
+/ip hotspot user profile add name="profile_30m" session-timeout=30m keepalive-timeout=10m idle-timeout=none shared-users=2 status-autorefresh=1m rate-limit="10M/5M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 30-Min Tier"
+/ip hotspot user profile add name="profile_1h" session-timeout=1h keepalive-timeout=10m idle-timeout=none shared-users=2 status-autorefresh=1m rate-limit="10M/5M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 1-Hour Tier"
+/ip hotspot user profile add name="profile_12h" session-timeout=12h keepalive-timeout=10m idle-timeout=none shared-users=2 status-autorefresh=1m rate-limit="15M/5M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 12-Hour Tier"
+/ip hotspot user profile add name="profile_1d" session-timeout=1d keepalive-timeout=10m idle-timeout=none shared-users=2 status-autorefresh=1m rate-limit="20M/10M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 24-Hour Tier"
+/ip hotspot user profile add name="profile_7d" session-timeout=7d keepalive-timeout=10m idle-timeout=none shared-users=2 status-autorefresh=1m rate-limit="20M/10M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass 7-Day Tier"
+/ip hotspot user profile add name="profile_duo" session-timeout=1d keepalive-timeout=10m idle-timeout=none shared-users=2 status-autorefresh=1m rate-limit="15M/5M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass Duo Tier (2 Devices)"
+/ip hotspot user profile add name="profile_family" session-timeout=1d keepalive-timeout=10m idle-timeout=none shared-users=5 status-autorefresh=1m rate-limit="25M/10M" add-mac-cookie=yes mac-cookie-timeout=3d comment="WavePass Family Tier (5 Devices)"
 
 # 5. Anti-Tethering Firewall Mangle Rule (Blocks Phone Hotspot Forwarding)
 /ip firewall mangle add chain=postrouting action=change-ttl new-ttl=set:1 out-interface=bridge1 comment="WavePass: Anti-Tethering"

@@ -48,6 +48,7 @@ export class VouchersController {
         directMode?: boolean | string;
         createdAt?: string;
         expiresAt?: string;
+        usedAt?: string;
         mac?: string;
         ip?: string;
       }>;
