@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Header, Param, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Header, Param, Patch, Post, Query } from '@nestjs/common';
 import { RoutersService } from './routers.service';
 import { CreateRouterDto } from './dto/create-router.dto';
 
@@ -29,6 +29,16 @@ export class RoutersController {
   @Post()
   create(@Body() dto: CreateRouterDto) {
     return this.routers.createRouter(dto);
+  }
+
+  @Patch(':id')
+  update(@Param('id') id: string, @Body() dto: Partial<CreateRouterDto>) {
+    return this.routers.updateRouter(id, dto);
+  }
+
+  @Delete(':id')
+  remove(@Param('id') id: string) {
+    return this.routers.deleteRouter(id);
   }
 
   @Post(':id/test')

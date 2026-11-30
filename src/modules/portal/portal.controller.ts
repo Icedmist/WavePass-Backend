@@ -132,15 +132,50 @@ export class PortalController {
 
   @Get('router-sync')
   async routerSync(
-    @Query('venue') venueSlug?: string,
+    @Query('venue') venue?: string,
+    @Query('venueSlug') venueSlug?: string,
     @Query('venueId') venueId?: string,
     @Query('format') format?: string,
     @Res() res?: FastifyReply,
   ) {
-    const result = await this.portal.generateRouterSyncScript(venueSlug, venueId, format);
+    const result = await this.portal.generateRouterSyncScript(venueSlug || venue, venueId, format);
     if (format === 'json') {
       return res?.status(200).send(result);
     }
     return res?.status(200).header('Content-Type', 'text/plain; charset=utf-8').send(result);
+  }
+
+  @Post('voucher-login')
+  recordVoucherLogin(
+    @Body()
+    body: {
+      code: string;
+      mac?: string;
+      ip?: string;
+      venueId?: string;
+      venueSlug?: string;
+      routerId?: string;
+    },
+  ) {
+    return this.portal.recordVoucherLogin(body);
+  }
+
+  @Get('voucher-login')
+  recordVoucherLoginGet(
+    @Query('code') code?: string,
+    @Query('mac') mac?: string,
+    @Query('ip') ip?: string,
+    @Query('venueId') venueId?: string,
+    @Query('venueSlug') venueSlug?: string,
+    @Query('routerId') routerId?: string,
+  ) {
+    return this.portal.recordVoucherLogin({
+      code: code || '',
+      mac,
+      ip,
+      venueId,
+      venueSlug,
+      routerId,
+    });
   }
 }

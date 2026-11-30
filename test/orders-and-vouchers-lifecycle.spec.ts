@@ -118,10 +118,59 @@ describe('Orders fallback fulfilment & Vouchers lazy sweep', () => {
     expect(prisma.voucher.updateMany).toHaveBeenCalledWith({
       where: {
         expiresAt: { lt: expect.any(Date) },
-        status: { in: ['ISSUED', 'GENERATED'] },
+        status: { in: ['ISSUED', 'GENERATED', 'ACTIVE', 'REDEEMED'] },
       },
-      data: { status: 'EXPIRED' },
+      data: { status: 'EXPIRED', consumedAt: expect.any(Date) },
     });
     expect(res.status).toBe('EXPIRED');
+  });
+
+  it('VouchersService.syncVouchers transitions GENERATED -> ACTIVE -> EXPIRED monotonically', async () => {
+    const updates: any[] = [];
+    const prisma: any = {
+      plan: { findMany: vi.fn().mockResolvedValue([{ id: 'p1', name: '30m', durationSeconds: 1800 }]) },
+      voucher: {
+        findUnique: vi.fn()
+          .mockResolvedValueOnce({
+            id: 'v-act',
+            status: 'GENERATED',
+            sold: false,
+            firstLoginAt: null,
+            redeemedAt: null,
+            expiresAt: new Date(Date.now() + 30 * 86400_000),
+            plan: { durationSeconds: 1800 },
+          })
+          .mockResolvedValueOnce({
+            id: 'v-exp',
+            status: 'EXPIRED',
+            sold: true,
+            consumedAt: new Date(),
+            plan: { durationSeconds: 1800 },
+          }),
+        update: vi.fn(async ({ data }: any) => {
+          updates.push(data);
+          return {};
+        }),
+      },
+    };
+
+    const svc = new VouchersService(prisma, {} as any);
+    await svc.syncVouchers({
+      venueId: 'venue-1',
+      vouchers: [
+        { code: '112233', status: 'in_use', mac: 'AA:BB:CC:DD:EE:01', ip: '192.168.88.50', durationSeconds: 1800 },
+        { code: '445566', status: 'in_use', mac: 'AA:BB:CC:DD:EE:02', durationSeconds: 1800 },
+      ],
+    });
+
+    // First voucher flipped to ACTIVE with recalculated session expiry (<= 30m) and bound MAC
+    expect(updates[0].status).toBe('ACTIVE');
+    expect(updates[0].redeemedMac).toBe('AA:BB:CC:DD:EE:01');
+    expect(updates[0].firstLoginAt).toBeInstanceOf(Date);
+    expect(updates[0].expiresAt.getTime() - updates[0].firstLoginAt.getTime()).toBeLessThanOrEqual(1800_000 + 50);
+    // Second voucher (already EXPIRED) MUST NEVER revert back to ACTIVE
+    if (updates[1]) {
+      expect(updates[1].status).toBeUndefined();
+    }
   });
 });
