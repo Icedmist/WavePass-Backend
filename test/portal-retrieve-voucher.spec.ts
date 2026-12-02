@@ -165,4 +165,100 @@ describe('PortalService.retrieveVoucher iPhone & Universal Retrieval Tests', () 
     expect(res.pendingApproval).toBe(true);
     expect(res.planName).toBe('Day Pass');
   });
+
+  it('does NOT return a legacy MAC-bound GENERATED 30-min voucher issued days ago with 30-day shelf-life expiresAt', async () => {
+    const threeDaysAgo = new Date(Date.now() - 3 * 24 * 3600 * 1000);
+    const thirtyDaysOut = new Date(Date.now() + 27 * 24 * 3600 * 1000);
+    const prisma: any = {
+      voucher: {
+        findMany: vi.fn(async () => [
+          {
+            id: 'v-legacy',
+            displayCodeEnc: '567385',
+            redeemedMac: 'B6:94:89:FA:3E:E8',
+            status: 'GENERATED',
+            issuedAt: threeDaysAgo,
+            redeemedAt: null,
+            firstLoginAt: null,
+            expiresAt: thirtyDaysOut,
+            plan: { name: '30 minute', durationSeconds: 1800 },
+          },
+        ]),
+        findFirst: vi.fn(async () => null),
+        update: vi.fn(async () => ({})),
+      },
+      order: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []) },
+      payment: { findFirst: vi.fn(async () => null) },
+    };
+
+    const service = makeService(prisma);
+    const res: any = await service.retrieveVoucher({ mac: 'B6:94:89:FA:3E:E8', venueId: 'flagship' });
+    expect(res.found).toBe(false);
+  });
+
+  it('caps remainingSeconds to firstLoginAt + plan.durationSeconds even when stored expiresAt is 30 days out', async () => {
+    const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000);
+    const thirtyDaysOut = new Date(Date.now() + 30 * 24 * 3600 * 1000);
+    const prisma: any = {
+      voucher: {
+        findMany: vi.fn(async () => [
+          {
+            id: 'v-active-cap',
+            displayCodeEnc: '445566',
+            redeemedMac: 'AA:BB:CC:DD:EE:11',
+            status: 'ACTIVE',
+            issuedAt: tenMinAgo,
+            firstLoginAt: tenMinAgo,
+            redeemedAt: tenMinAgo,
+            expiresAt: thirtyDaysOut,
+            plan: { name: '30 minute', durationSeconds: 1800 },
+          },
+        ]),
+        findFirst: vi.fn(async () => null),
+        update: vi.fn(async () => ({})),
+      },
+      order: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []) },
+      payment: { findFirst: vi.fn(async () => null) },
+    };
+
+    const service = makeService(prisma);
+    const res: any = await service.retrieveVoucher({ mac: 'AA:BB:CC:DD:EE:11', venueId: 'flagship' });
+    expect(res.found).toBe(true);
+    expect(res.voucherCode).toBe('445566');
+    expect(res.remainingSeconds).toBeLessThanOrEqual(1200);
+    expect(res.remainingSeconds).toBeGreaterThan(1100);
+  });
+
+  it('does NOT return an EXPIRED voucher via payment reference lookup', async () => {
+    const futureShelf = new Date(Date.now() + 24 * 3600 * 1000);
+    const prisma: any = {
+      voucher: {
+        findMany: vi.fn(async () => []),
+        findFirst: vi.fn(async () => null),
+        update: vi.fn(async () => ({})),
+      },
+      payment: {
+        findFirst: vi.fn(async () => ({
+          id: 'pay-exp',
+          providerReference: 'TRF-OLD-9999',
+          status: 'FULFILLED',
+          vouchers: [
+            {
+              id: 'v-exp',
+              displayCodeEnc: '998877',
+              status: 'EXPIRED',
+              expiresAt: futureShelf,
+              plan: { name: '1 Hour Quick Pass', durationSeconds: 3600 },
+            },
+          ],
+          order: { plan: { name: '1 Hour Quick Pass', durationSeconds: 3600 } },
+        })),
+      },
+      order: { findFirst: vi.fn(async () => null), findMany: vi.fn(async () => []) },
+    };
+
+    const service = makeService(prisma);
+    const res: any = await service.retrieveVoucher({ q: 'TRF-OLD-9999', venueId: 'flagship' });
+    expect(res.found).toBe(false);
+  });
 });
