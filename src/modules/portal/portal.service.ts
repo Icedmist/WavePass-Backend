@@ -426,8 +426,7 @@ export class PortalService {
 
       const now = Date.now();
       for (const v of redeemedVouchers) {
-        const durationMs = (v.plan?.durationSeconds || 3600) * 1000;
-        const expiry = v.expiresAt ? v.expiresAt.getTime() : (v.redeemedAt ? v.redeemedAt.getTime() + durationMs : 0);
+        const expiry = this.computeEffectiveExpiryMs(v);
         if (expiry > now) {
           activeVoucher = { ...v, calculatedExpiry: new Date(expiry) };
           session = {
@@ -435,7 +434,7 @@ export class PortalService {
             mac: normalized,
             voucher: v,
             expiresAt: new Date(expiry),
-            startedAt: v.redeemedAt || v.issuedAt,
+            startedAt: v.firstLoginAt || v.redeemedAt || v.issuedAt,
           };
           break;
         }
@@ -1265,6 +1264,40 @@ export class PortalService {
     };
   }
 
+  private computeEffectiveExpiryMs(v: any, fallbackDurationSeconds?: number): number {
+    const durMs = (v.plan?.durationSeconds || fallbackDurationSeconds || 3600) * 1000;
+    const rawExp = v.expiresAt ? new Date(v.expiresAt).getTime() : 0;
+    const startTime =
+      (v.firstLoginAt ? new Date(v.firstLoginAt).getTime() : 0) ||
+      (v.redeemedAt ? new Date(v.redeemedAt).getTime() : 0);
+
+    if (startTime > 0) {
+      const sessionExp = startTime + durMs;
+      return rawExp > 0 ? Math.min(rawExp, sessionExp) : sessionExp;
+    }
+
+    // Legacy MAC-bound GENERATED/ISSUED vouchers (from pre-fix portals that patched
+    // redeemedMac without stamping firstLoginAt/redeemedAt) must not inherit the
+    // 30-day shelf-life expiresAt as live session time.
+    const isLegacyMacBound =
+      (v.status === 'GENERATED' || v.status === 'ISSUED') &&
+      Boolean(v.redeemedMac || v.redeemedDeviceId);
+    if (isLegacyMacBound) {
+      const issuedMs = v.issuedAt ? new Date(v.issuedAt).getTime() : 0;
+      if (issuedMs > 0) {
+        const legacyExp = issuedMs + durMs;
+        return rawExp > 0 ? Math.min(rawExp, legacyExp) : legacyExp;
+      }
+      return 0;
+    }
+
+    return rawExp > 0 ? rawExp : Date.now() + durMs;
+  }
+
+  private isTerminalVoucherStatus(status?: string | null): boolean {
+    return status === 'EXPIRED' || status === 'REVOKED' || status === 'CONSUMED';
+  }
+
   async retrieveVoucher(query: {
     mac?: string;
     q?: string;
@@ -1316,9 +1349,10 @@ export class PortalService {
     };
 
     // Helper to safely format found voucher response and optionally re-bind to current device MAC
-    const returnFoundVoucher = async (v: any, fallbackPlanName?: string) => {
-      const durMs = (v.plan?.durationSeconds || 3600) * 1000;
-      const expTime = v.expiresAt ? v.expiresAt.getTime() : (v.redeemedAt ? v.redeemedAt.getTime() + durMs : Date.now() + durMs);
+    const returnFoundVoucher = async (v: any, fallbackPlanName?: string, fallbackDurationSeconds?: number) => {
+      const durMs = (v.plan?.durationSeconds || fallbackDurationSeconds || 3600) * 1000;
+      const effectiveExp = this.computeEffectiveExpiryMs(v, fallbackDurationSeconds);
+      const expTime = Math.min(effectiveExp, Date.now() + durMs);
       const expDate = new Date(expTime);
 
       // Re-bind to caller's device MAC if provided and changed (vital for iOS Private MAC & device handover)
@@ -1372,11 +1406,7 @@ export class PortalService {
 
       const now = Date.now();
       for (const v of activeVouchers) {
-        const durMs = (v.plan?.durationSeconds || 3600) * 1000;
-        const startTime = v.firstLoginAt?.getTime() || v.redeemedAt?.getTime();
-        const exp = startTime
-          ? Math.min(v.expiresAt ? v.expiresAt.getTime() : startTime + durMs, startTime + durMs)
-          : (v.expiresAt ? v.expiresAt.getTime() : 0);
+        const exp = this.computeEffectiveExpiryMs(v);
         if (exp > now) {
           return returnFoundVoucher(v);
         }
@@ -1425,12 +1455,8 @@ export class PortalService {
         include: { plan: true },
       });
 
-      if (v && v.status !== 'EXPIRED' && v.status !== 'REVOKED' && v.status !== 'CONSUMED') {
-        const durMs = (v.plan?.durationSeconds || 3600) * 1000;
-        const startTime = v.firstLoginAt?.getTime() || v.redeemedAt?.getTime();
-        const exp = startTime
-          ? Math.min(v.expiresAt ? v.expiresAt.getTime() : startTime + durMs, startTime + durMs)
-          : (v.expiresAt ? v.expiresAt.getTime() : Date.now() + durMs);
+      if (v && !this.isTerminalVoucherStatus(v.status)) {
+        const exp = this.computeEffectiveExpiryMs(v);
         if (exp > Date.now()) {
           return returnFoundVoucher(v);
         }
@@ -1453,10 +1479,12 @@ export class PortalService {
       if (payment) {
         if (payment.vouchers && payment.vouchers.length > 0) {
           const pv = payment.vouchers[0];
-          const durMs = (pv.plan?.durationSeconds || payment.order?.plan?.durationSeconds || 3600) * 1000;
-          const exp = pv.expiresAt ? pv.expiresAt.getTime() : (pv.redeemedAt ? pv.redeemedAt.getTime() + durMs : Date.now() + durMs);
-          if (exp > Date.now()) {
-            return returnFoundVoucher(pv, payment.order?.plan?.name);
+          if (!this.isTerminalVoucherStatus(pv.status)) {
+            const fallbackDur = payment.order?.plan?.durationSeconds;
+            const exp = this.computeEffectiveExpiryMs(pv, fallbackDur);
+            if (exp > Date.now()) {
+              return returnFoundVoucher(pv, payment.order?.plan?.name, fallbackDur);
+            }
           }
         }
         if (payment.status === 'PENDING' || payment.order?.status === 'AWAITING_PAYMENT') {
@@ -1560,10 +1588,12 @@ export class PortalService {
       for (const ord of matchingOrders) {
         if (ord.payment?.vouchers && ord.payment.vouchers.length > 0) {
           const ov = ord.payment.vouchers[0];
-          const durMs = (ov.plan?.durationSeconds || ord.plan?.durationSeconds || 3600) * 1000;
-          const exp = ov.expiresAt ? ov.expiresAt.getTime() : (ov.redeemedAt ? ov.redeemedAt.getTime() + durMs : Date.now() + durMs);
-          if (exp > Date.now()) {
-            return returnFoundVoucher(ov, ord.plan?.name);
+          if (!this.isTerminalVoucherStatus(ov.status)) {
+            const fallbackDur = ord.plan?.durationSeconds;
+            const exp = this.computeEffectiveExpiryMs(ov, fallbackDur);
+            if (exp > Date.now()) {
+              return returnFoundVoucher(ov, ord.plan?.name, fallbackDur);
+            }
           }
         } else if (ord.status === 'AWAITING_PAYMENT') {
           return {
@@ -1606,10 +1636,12 @@ export class PortalService {
               if (ord) {
                 if (ord.payment?.vouchers && ord.payment.vouchers.length > 0) {
                   const nv = ord.payment.vouchers[0];
-                  const durMs = (nv.plan?.durationSeconds || ord.plan?.durationSeconds || 3600) * 1000;
-                  const exp = nv.expiresAt ? nv.expiresAt.getTime() : (nv.redeemedAt ? nv.redeemedAt.getTime() + durMs : Date.now() + durMs);
-                  if (exp > Date.now()) {
-                    return returnFoundVoucher(nv, ord.plan?.name);
+                  if (!this.isTerminalVoucherStatus(nv.status)) {
+                    const fallbackDur = ord.plan?.durationSeconds;
+                    const exp = this.computeEffectiveExpiryMs(nv, fallbackDur);
+                    if (exp > Date.now()) {
+                      return returnFoundVoucher(nv, ord.plan?.name, fallbackDur);
+                    }
                   }
                 } else if (ord.status === 'AWAITING_PAYMENT') {
                   return {
