@@ -1,6 +1,8 @@
-import { CanActivate, ExecutionContext, ForbiddenException, Injectable, UnauthorizedException } from '@nestjs/common';
+import { CanActivate, ExecutionContext, ForbiddenException, Injectable, Optional, UnauthorizedException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
 import { AdminAuthService } from '../admin/admin-auth.service';
 import { PrismaService } from '../../common/prisma.service';
+import { VENUE_ROLES_KEY } from './venue-roles.decorator';
 
 interface CallerIdentity {
   email: string;
@@ -9,10 +11,9 @@ interface CallerIdentity {
 }
 
 /**
- * Venue-scoped auth for virtual-account endpoints. Follows the same Bearer
- * token pattern as AdminAuthGuard (admin.controller.ts), then additionally
- * verifies the caller actually operates the venue: the platform admin
- * operates every venue, any other caller must be a VenueMember of it.
+ * Venue-scoped auth + role guard. Follows the same Bearer token pattern as
+ * AdminAuthGuard, then verifies the caller actually belongs to the venue and
+ * holds an allowed VenueMember role (when @RequireVenueRoles is set).
  *
  * Two token types are accepted:
  *  1. Backend admin JWT (POST /admin/verify-password) — matches the web admin
@@ -25,6 +26,7 @@ export class VenueAuthGuard implements CanActivate {
   constructor(
     private readonly auth: AdminAuthService,
     private readonly prisma: PrismaService,
+    @Optional() private readonly reflector?: Reflector,
   ) {}
 
   async canActivate(context: ExecutionContext): Promise<boolean> {
@@ -37,8 +39,14 @@ export class VenueAuthGuard implements CanActivate {
       throw new ForbiddenException('Venue could not be resolved for authorization');
     }
 
-    // Platform admin operates every venue.
-    if (identity.email && identity.email === this.auth.getAdminEmail()) return true;
+    req.callerIdentity = identity;
+    req.venueId = venueId;
+
+    // Platform admin operates every venue with Owner privileges.
+    if (identity.email && identity.email === this.auth.getAdminEmail()) {
+      req.venueMemberRole = 'Owner';
+      return true;
+    }
 
     // Supabase tokens carry the auth uid directly (User.id === auth uid in
     // this project); the admin JWT only has the email, so look the user up.
@@ -52,6 +60,20 @@ export class VenueAuthGuard implements CanActivate {
       where: { venueId_userId: { venueId, userId } },
     });
     if (!member) throw new ForbiddenException('Caller does not operate this venue');
+
+    const memberRole = String(member.role || 'Owner');
+    req.venueMemberRole = memberRole;
+
+    const requiredRoles = this.reflector?.getAllAndOverride<string[]>(VENUE_ROLES_KEY, [
+      context.getHandler(),
+      context.getClass(),
+    ]);
+    if (requiredRoles && requiredRoles.length > 0) {
+      const allowed = requiredRoles.map((r) => r.toLowerCase());
+      if (!allowed.includes(memberRole.toLowerCase())) {
+        throw new ForbiddenException(`Role "${memberRole}" is not permitted for this action`);
+      }
+    }
     return true;
   }
 
@@ -88,17 +110,57 @@ export class VenueAuthGuard implements CanActivate {
     }
   }
 
-  /** venueId comes from the route param (ensure/byVenue), the DTO (POST /),
-   *  or the virtual account row itself (GET /:id). */
+  /** Resolves venueId from route params, query, body, or target resource record. */
   private async resolveVenueId(req: any): Promise<string | null> {
     const params = req.params || {};
-    if (params.venueId) return String(params.venueId);
-    if (params.id) {
-      const va = await this.prisma.virtualAccount.findUnique({ where: { id: params.id } });
-      return va?.venueId || null;
-    }
+    const query = req.query || {};
     const body = req.body || {};
+
+    if (params.venueId) return String(params.venueId);
     if (body.venueId) return String(body.venueId);
+    if (query.venueId) return String(query.venueId);
+
+    const url = String(req.url || '');
+    if (params.id) {
+      const id = String(params.id);
+      if (url.includes('/venues/')) {
+        return id;
+      }
+      if (url.includes('/routers/') && this.prisma.router?.findUnique) {
+        const r = await this.prisma.router.findUnique({ where: { id } }).catch(() => null);
+        if (r?.venueId) return r.venueId;
+      }
+      if (url.includes('/plans/') && this.prisma.plan?.findUnique) {
+        const p = await this.prisma.plan.findUnique({ where: { id } }).catch(() => null);
+        if (p?.venueId) return p.venueId;
+      }
+      if (url.includes('/vouchers/') && this.prisma.voucher?.findUnique) {
+        const v = await this.prisma.voucher.findUnique({ where: { id } }).catch(() => null);
+        if (v?.venueId) return v.venueId;
+      }
+      if (url.includes('/cashouts/') && this.prisma.cashout?.findUnique) {
+        const c = await this.prisma.cashout.findUnique({ where: { id } }).catch(() => null);
+        if (c?.venueId) return c.venueId;
+      }
+      if (this.prisma.virtualAccount?.findUnique) {
+        const va = await this.prisma.virtualAccount.findUnique({ where: { id } }).catch(() => null);
+        if (va?.venueId) return va.venueId;
+      }
+    }
+
+    if (body.cashoutId && this.prisma.cashout?.findUnique) {
+      const c = await this.prisma.cashout.findUnique({ where: { id: String(body.cashoutId) } }).catch(() => null);
+      if (c?.venueId) return c.venueId;
+    }
+
+    if (params.code && this.prisma.voucher?.findFirst) {
+      const cleanCode = String(params.code).trim().toUpperCase();
+      const v = await this.prisma.voucher
+        .findFirst({ where: { displayCodeEnc: cleanCode } })
+        .catch(() => null);
+      if (v?.venueId) return v.venueId;
+    }
+
     return null;
   }
 }

@@ -840,6 +840,49 @@ export class PortalService {
     };
   }
 
+  /**
+   * Marks a voucher EXPIRED when RouterOS captive portal reports an uptime/limit/expired
+   * error (replaces direct anon Supabase PATCH from login.html so RLS can be locked down).
+   */
+  async recordVoucherExpiry(body: {
+    code: string;
+    reason?: string;
+    venueId?: string;
+    venueSlug?: string;
+  }) {
+    const cleanCode = (body.code || '').trim().toUpperCase().replace(/\s+/g, '');
+    if (!cleanCode) return { ok: false, error: 'code is required' };
+
+    let resolvedVenueId = body.venueId?.trim() || undefined;
+    if (!resolvedVenueId && body.venueSlug) {
+      const venue = await this.prisma.venue.findFirst({ where: { slug: body.venueSlug.trim().toLowerCase() } }).catch(() => null);
+      resolvedVenueId = venue?.id;
+    }
+
+    const voucher = await this.prisma.voucher.findFirst({
+      where: {
+        OR: [{ displayCodeEnc: cleanCode }, { codeHash: cleanCode }],
+        ...(resolvedVenueId ? { venueId: resolvedVenueId } : {}),
+      },
+    });
+    if (!voucher) return { ok: false, found: false };
+
+    const now = new Date();
+    if (voucher.status !== 'EXPIRED' && voucher.status !== 'REVOKED' && voucher.status !== 'CONSUMED') {
+      await this.prisma.voucher.update({
+        where: { id: voucher.id },
+        data: { status: 'EXPIRED', consumedAt: voucher.consumedAt || now, expiresAt: voucher.expiresAt && voucher.expiresAt < now ? voucher.expiresAt : now },
+      });
+    }
+
+    await this.prisma.session.updateMany({
+      where: { voucherId: voucher.id, status: 'ACTIVE' },
+      data: { status: 'EXPIRED', endedAt: now },
+    }).catch(() => {});
+
+    return { ok: true, found: true, voucherCode: voucher.displayCodeEnc || cleanCode, status: 'EXPIRED' };
+  }
+
   async generateRouterSyncScript(venueSlug?: string, venueId?: string, format?: string) {
     const slug = venueSlug || 'flagship';
     const venue = venueId

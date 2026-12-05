@@ -1,7 +1,9 @@
-import { Body, Controller, Delete, Get, Param, Patch, Post, Query } from '@nestjs/common';
+import { Body, Controller, Delete, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
 import { PlansService } from './plans.service';
 import { CreatePlanDto } from './dto/create-plan.dto';
 import { UpdatePlanDto } from './dto/update-plan.dto';
+import { VenueAuthGuard } from '../virtual-accounts/venue-auth.guard';
+import { RequireVenueRoles } from '../virtual-accounts/venue-roles.decorator';
 
 @Controller('plans')
 export class PlansController {
@@ -22,16 +24,22 @@ export class PlansController {
     return this.plans.getPlanById(id);
   }
 
+  @UseGuards(VenueAuthGuard)
+  @RequireVenueRoles('Owner', 'Admin')
   @Post()
   create(@Body() dto: CreatePlanDto) {
     return this.plans.createPlan(dto);
   }
 
+  @UseGuards(VenueAuthGuard)
+  @RequireVenueRoles('Owner', 'Admin')
   @Patch(':id')
   update(@Param('id') id: string, @Body() dto: UpdatePlanDto) {
     return this.plans.updatePlan(id, dto);
   }
 
+  @UseGuards(VenueAuthGuard)
+  @RequireVenueRoles('Owner', 'Admin')
   @Delete(':id')
   deactivate(@Param('id') id: string) {
     return this.plans.deactivatePlan(id);
