@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { EmailService } from '../src/common/email.service';
+import { AdminAuthGuard } from '../src/modules/admin/admin-auth.guard';
+import { AdminService } from '../src/modules/admin/admin.service';
 import { VenueAuthGuard } from '../src/modules/virtual-accounts/venue-auth.guard';
 import { VenuesService } from '../src/modules/venues/venues.service';
 import { PortalService } from '../src/modules/portal/portal.service';
@@ -230,5 +232,100 @@ describe('VenuesService Staff Roles (4b) & Sales Summary (4c)', () => {
     expect(summary.topPlans[0].sharePercent).toBe(75);
     expect(summary.routers.online).toBe(1);
     expect(summary.routers.offline).toBe(1);
+  });
+});
+
+describe('Audit fixes: AdminAuthGuard Supabase fallback, VenueAuthGuard email fallback, Cashier license inheritance', () => {
+  it('AdminAuthGuard accepts Supabase token belonging to platform admin email', async () => {
+    process.env.SUPABASE_URL = 'https://mock.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'srv-key';
+    const origFetch = global.fetch;
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ id: 'sb-uid', email: 'talk2icedmist@gmail.com' }),
+    })) as any;
+
+    try {
+      const auth: any = {
+        verifyToken: vi.fn(() => { throw new Error('not admin jwt'); }),
+        getAdminEmail: () => 'talk2icedmist@gmail.com',
+      };
+      const guard = new AdminAuthGuard(auth);
+      const ok = await guard.canActivate({
+        switchToHttp: () => ({ getRequest: () => ({ headers: { authorization: 'Bearer sb_tok' } }) }),
+      } as any);
+      expect(ok).toBe(true);
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  it('VenueAuthGuard falls back to email lookup when Supabase uid differs from invited staff User.id', async () => {
+    process.env.SUPABASE_URL = 'https://mock.supabase.co';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = 'srv-key';
+    const origFetch = global.fetch;
+    global.fetch = vi.fn(async () => ({
+      ok: true,
+      json: async () => ({ id: 'new-sb-uid', email: 'cashier@venue.com' }),
+    })) as any;
+
+    try {
+      const auth: any = {
+        verifyToken: vi.fn(() => { throw new Error('not admin jwt'); }),
+        getAdminEmail: () => 'talk2icedmist@gmail.com',
+      };
+      const prisma: any = {
+        user: { findUnique: vi.fn(async () => ({ id: 'invited-prisma-uid', email: 'cashier@venue.com' })) },
+        venueMember: {
+          findUnique: vi.fn(async ({ where }: any) =>
+            where.venueId_userId.userId === 'invited-prisma-uid'
+              ? { venueId: 'v-1', userId: 'invited-prisma-uid', role: 'Cashier' }
+              : null,
+          ),
+        },
+      };
+      const reflector: any = { getAllAndOverride: vi.fn(() => ['Owner', 'Admin', 'Cashier']) };
+      const guard = new VenueAuthGuard(auth, prisma, reflector);
+
+      const ok = await guard.canActivate({
+        switchToHttp: () => ({ getRequest: () => ({ headers: { authorization: 'Bearer sb_tok' }, params: { venueId: 'v-1' } }) }),
+        getHandler: () => () => {},
+        getClass: () => class {},
+      } as any);
+      expect(ok).toBe(true);
+    } finally {
+      global.fetch = origFetch;
+    }
+  });
+
+  it('AdminService.checkAccountActivation inherits active venue license for Cashier staff', async () => {
+    const futureExpiry = new Date(Date.now() + 60 * 86400000);
+    const prisma: any = {
+      activationCode: {
+        updateMany: vi.fn(async () => ({ count: 0 })),
+        findFirst: vi.fn(async ({ where }: any) => {
+          if (where?.venueId === 'v-paid') {
+            return { code: 'WP-PAY-OWNER-1234', status: 'USED', kind: 'LICENSE', venueId: 'v-paid', expiresAt: futureExpiry };
+          }
+          return null;
+        }),
+      },
+      activationRedemption: { findFirst: vi.fn(async () => null) },
+      user: {
+        findUnique: vi.fn(async () => ({
+          id: 'u-cashier',
+          email: 'cashier@venue.com',
+          memberships: [{ venueId: 'v-paid', role: 'Cashier' }],
+        })),
+      },
+      venueMember: { findMany: vi.fn(async () => []) },
+    };
+
+    const svc = new AdminService(prisma, {} as any, {} as any, {} as any);
+    const res: any = await svc.checkAccountActivation('cashier@venue.com');
+    expect(res.ok).toBe(true);
+    expect(res.activated).toBe(true);
+    expect(res.inheritedFromVenue).toBe(true);
+    expect(res.role).toBe('Cashier');
   });
 });

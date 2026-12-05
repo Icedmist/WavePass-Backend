@@ -49,16 +49,22 @@ export class VenueAuthGuard implements CanActivate {
     }
 
     // Supabase tokens carry the auth uid directly (User.id === auth uid in
-    // this project); the admin JWT only has the email, so look the user up.
-    let userId = identity.userId;
-    if (!userId && identity.email) {
-      const user = await this.prisma.user.findUnique({ where: { email: identity.email } });
-      userId = user?.id;
+    // this project); fall back to email lookup when staff were invited before
+    // signing up in Supabase Auth (their User.id may differ from auth.uid()).
+    let member: any = null;
+    if (identity.userId) {
+      member = await this.prisma.venueMember.findUnique({
+        where: { venueId_userId: { venueId, userId: identity.userId } },
+      });
     }
-    if (!userId) throw new ForbiddenException('Caller does not operate this venue');
-    const member = await this.prisma.venueMember.findUnique({
-      where: { venueId_userId: { venueId, userId } },
-    });
+    if (!member && identity.email) {
+      const user = await this.prisma.user.findUnique({ where: { email: identity.email } });
+      if (user?.id) {
+        member = await this.prisma.venueMember.findUnique({
+          where: { venueId_userId: { venueId, userId: user.id } },
+        });
+      }
+    }
     if (!member) throw new ForbiddenException('Caller does not operate this venue');
 
     const memberRole = String(member.role || 'Owner');
