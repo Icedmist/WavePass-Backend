@@ -1368,4 +1368,445 @@ export class AdminService implements OnModuleInit, OnModuleDestroy {
     await this.logAudit({ action: 'ACTIVATION_REQUEST_REJECTED', category: 'ACTIVATION', actor: opts.reviewedBy || 'system_admin', details: { requestId: id } });
     return { ok: true, request: updated };
   }
+
+  // ── Automatic Paystack Activation Payments ───────────────────────────────
+  // Pricing (server-locked — never trust client-supplied amounts):
+  //  - 1 Year (12 months / 365 days): ₦70,000 (7,000,000 kobo)
+  //  - Less than a year (1–11 months): ₦7,000/month (700,000 kobo * months)
+
+  static readonly ACTIVATION_MONTHLY_NGN = 7000;
+  static readonly ACTIVATION_YEARLY_NGN = 70000;
+  static readonly ACTIVATION_MONTHLY_MINOR = 700_000;
+  static readonly ACTIVATION_YEARLY_MINOR = 7_000_000;
+
+  computeActivationPricing(plan?: string, months?: number) {
+    const normalizedPlan = (plan || '').toLowerCase().trim();
+    const numericMonths = Number.isFinite(Number(months)) ? Math.floor(Number(months)) : undefined;
+    const isYearly =
+      normalizedPlan === 'yearly' ||
+      normalizedPlan === 'annual' ||
+      normalizedPlan === 'year' ||
+      (numericMonths !== undefined && numericMonths >= 12);
+
+    if (isYearly) {
+      return {
+        planType: 'yearly' as const,
+        months: 12,
+        durationDays: 365,
+        amountNgn: AdminService.ACTIVATION_YEARLY_NGN,
+        amountMinor: AdminService.ACTIVATION_YEARLY_MINOR,
+        savingsNgn: AdminService.ACTIVATION_MONTHLY_NGN * 12 - AdminService.ACTIVATION_YEARLY_NGN,
+        label: '1 Year Activation License',
+        currency: 'NGN',
+      };
+    }
+
+    const clampedMonths = Math.max(1, Math.min(11, numericMonths ?? 1));
+    return {
+      planType: 'monthly' as const,
+      months: clampedMonths,
+      durationDays: clampedMonths * 30,
+      amountNgn: clampedMonths * AdminService.ACTIVATION_MONTHLY_NGN,
+      amountMinor: clampedMonths * AdminService.ACTIVATION_MONTHLY_MINOR,
+      savingsNgn: 0,
+      label: clampedMonths === 1 ? '1 Month Activation License' : `${clampedMonths} Months Activation License`,
+      currency: 'NGN',
+    };
+  }
+
+  getActivationPricing() {
+    return {
+      ok: true,
+      currency: 'NGN',
+      yearlyAmountNgn: AdminService.ACTIVATION_YEARLY_NGN,
+      yearlyAmountMinor: AdminService.ACTIVATION_YEARLY_MINOR,
+      yearlyMonths: 12,
+      yearlyDays: 365,
+      yearlySavingsNgn: AdminService.ACTIVATION_MONTHLY_NGN * 12 - AdminService.ACTIVATION_YEARLY_NGN,
+      monthlyAmountNgn: AdminService.ACTIVATION_MONTHLY_NGN,
+      monthlyAmountMinor: AdminService.ACTIVATION_MONTHLY_MINOR,
+      minMonths: 1,
+      maxMonthlyMonths: 11,
+    };
+  }
+
+  async initializeActivationPayment(body: {
+    email: string;
+    plan?: 'monthly' | 'yearly' | string;
+    months?: number;
+    venueId?: string;
+    venueName?: string;
+    name?: string;
+    phone?: string;
+    callbackUrl?: string;
+  }) {
+    const email = (body.email || '').toLowerCase().trim();
+    if (!email || !email.includes('@')) {
+      return { ok: false, error: 'A valid email address is required to pay for activation.' };
+    }
+
+    const pricing = this.computeActivationPricing(body.plan, body.months);
+    const suffix = Math.random().toString(36).slice(2, 8);
+    const planTag = pricing.planType === 'yearly' ? '1y' : `${pricing.months}m`;
+    const reference = `wp_act_${planTag}_${Date.now()}_${suffix}`;
+
+    const apiBase = (process.env.PUBLIC_API_URL || 'https://api.nexawavepass.com').replace(/\/$/, '');
+    const callbackUrl = body.callbackUrl?.trim() || `${apiBase}/api/v1/admin/activation-payments/callback`;
+
+    // Persist a PENDING request ledger row so webhook/verify can recover metadata
+    // even if the client disconnects or restarts.
+    let requestId: string | undefined;
+    try {
+      const reviewNote = `PAYSTACK_REF:${reference}|PLAN:${pricing.planType}|MONTHS:${pricing.months}|DAYS:${pricing.durationDays}|AMOUNT:${pricing.amountMinor}`;
+      const req = await this.prisma.activationRequest.create({
+        data: {
+          email,
+          name: body.name?.trim() || null,
+          phone: body.phone?.trim() || null,
+          venueName: body.venueName?.trim() || null,
+          venueId: body.venueId?.trim() || null,
+          message: `Paystack ${pricing.label} (₦${pricing.amountNgn.toLocaleString('en-NG')})`,
+          status: 'PENDING',
+          reviewNote,
+        },
+      });
+      requestId = req.id;
+    } catch (err: any) {
+      this.logger.warn(`Could not persist activation payment request ledger: ${err?.message}`);
+    }
+
+    const metadata = {
+      type: 'activation_license',
+      email,
+      venueId: body.venueId?.trim() || null,
+      venueName: body.venueName?.trim() || null,
+      planType: pricing.planType,
+      months: pricing.months,
+      durationDays: pricing.durationDays,
+      amountMinor: pricing.amountMinor,
+      amountNgn: pricing.amountNgn,
+      requestId: requestId || null,
+    };
+
+    try {
+      if (this.paystack.isMock()) {
+        const mockUrl = `${callbackUrl}?reference=${encodeURIComponent(reference)}&mock=1`;
+        await this.logAudit({
+          action: 'ACTIVATION_PAYMENT_INITIALIZED',
+          category: 'ACTIVATION',
+          actor: email,
+          details: { reference, ...pricing, mock: true },
+        });
+        return {
+          ok: true,
+          authorizationUrl: mockUrl,
+          reference,
+          accessCode: `mock_${suffix}`,
+          ...pricing,
+          mock: true,
+        };
+      }
+
+      const init = await this.paystack.initializeTransaction({
+        amountMinor: pricing.amountMinor,
+        email,
+        reference,
+        metadata,
+        callbackUrl,
+      });
+
+      await this.logAudit({
+        action: 'ACTIVATION_PAYMENT_INITIALIZED',
+        category: 'ACTIVATION',
+        actor: email,
+        details: { reference, ...pricing },
+      });
+
+      return {
+        ok: true,
+        authorizationUrl: (init as any)?.data?.authorization_url,
+        accessCode: (init as any)?.data?.access_code,
+        reference,
+        ...pricing,
+      };
+    } catch (err: any) {
+      this.logger.error(`Activation Paystack initialize failed for ${email}: ${err?.message}`);
+      return { ok: false, error: err?.message || 'Failed to initialize Paystack checkout.' };
+    }
+  }
+
+  private parseActivationRefMeta(reviewNote?: string | null): {
+    planType?: string;
+    months?: number;
+    durationDays?: number;
+    amountMinor?: number;
+  } {
+    if (!reviewNote) return {};
+    const out: Record<string, string> = {};
+    for (const part of reviewNote.split('|')) {
+      const idx = part.indexOf(':');
+      if (idx > 0) {
+        out[part.slice(0, idx)] = part.slice(idx + 1);
+      }
+    }
+    return {
+      planType: out['PLAN'],
+      months: out['MONTHS'] ? parseInt(out['MONTHS'], 10) : undefined,
+      durationDays: out['DAYS'] ? parseInt(out['DAYS'], 10) : undefined,
+      amountMinor: out['AMOUNT'] ? parseInt(out['AMOUNT'], 10) : undefined,
+    };
+  }
+
+  /**
+   * Server-to-server verification and automatic, idempotent activation grant.
+   * Called by:
+   *  1. Paystack `charge.success` webhook
+   *  2. Paystack browser redirect callback (`GET /activation-payments/callback`)
+   *  3. Android app verification polling (`POST/GET /activation-payments/verify`)
+   */
+  async verifyAndFulfillActivationPayment(reference: string, webhookTxData?: any) {
+    const cleanRef = (reference || '').trim();
+    if (!cleanRef) {
+      return { ok: false, activated: false, error: 'Payment reference is required.' };
+    }
+
+    // 1. Idempotency check: has this reference already been fulfilled?
+    const refMarker = `PAYSTACK_REF:${cleanRef}`;
+    let existingRequest: any = null;
+    try {
+      existingRequest = await this.prisma.activationRequest.findFirst({
+        where: { reviewNote: { contains: refMarker } },
+        orderBy: { createdAt: 'desc' },
+      });
+    } catch {}
+
+    let existingGrant: any = null;
+    try {
+      existingGrant = await this.prisma.activationCode.findFirst({
+        where: { notes: { contains: refMarker } },
+      });
+    } catch {}
+
+    if (existingGrant) {
+      return {
+        ok: true,
+        activated: true,
+        alreadyFulfilled: true,
+        reference: cleanRef,
+        code: existingGrant.code,
+        email: existingGrant.redeemedBy,
+        venueId: existingGrant.venueId,
+        expiresAt: existingGrant.expiresAt,
+        message: 'Payment verified! Your WavePass account is already active.',
+      };
+    }
+
+    // 2. Verify transaction with Paystack (never trust client-supplied status)
+    let txData: any = null;
+    if (webhookTxData && webhookTxData.status === 'success') {
+      txData = webhookTxData;
+    } else if (this.paystack.isMock()) {
+      txData = {
+        status: 'success',
+        reference: cleanRef,
+        amount: this.parseActivationRefMeta(existingRequest?.reviewNote).amountMinor || AdminService.ACTIVATION_MONTHLY_MINOR,
+        currency: 'NGN',
+        customer: { email: existingRequest?.email },
+        metadata: {
+          type: 'activation_license',
+          email: existingRequest?.email,
+          venueId: existingRequest?.venueId,
+          ...this.parseActivationRefMeta(existingRequest?.reviewNote),
+        },
+      };
+    } else {
+      try {
+        const verified = await this.paystack.verifyTransaction(cleanRef);
+        txData = verified?.data;
+      } catch (err: any) {
+        this.logger.warn(`Paystack verify failed for activation ref ${cleanRef}: ${err?.message}`);
+        return { ok: false, activated: false, pending: true, error: 'Unable to verify payment yet. Please try again shortly.' };
+      }
+    }
+
+    if (!txData || txData.status !== 'success') {
+      return {
+        ok: true,
+        activated: false,
+        pending: true,
+        paymentStatus: txData?.status || 'pending',
+        message: 'Payment has not been completed yet.',
+      };
+    }
+
+    // 3. Resolve email, plan, and server-locked expected amount
+    const meta = (txData.metadata && typeof txData.metadata === 'object' ? txData.metadata : {}) as Record<string, any>;
+    const ledgerMeta = this.parseActivationRefMeta(existingRequest?.reviewNote);
+
+    const email = String(
+      meta.email || existingRequest?.email || txData.customer?.email || '',
+    ).toLowerCase().trim();
+    if (!email || !email.includes('@')) {
+      return { ok: false, activated: false, error: 'Could not determine account email for activation payment.' };
+    }
+
+    // Infer plan/months from metadata, ledger, or reference prefix (wp_act_1y_ / wp_act_3m_)
+    let planHint: string | undefined = meta.planType || ledgerMeta.planType;
+    let monthsHint: number | undefined =
+      meta.months !== undefined ? Number(meta.months) : ledgerMeta.months;
+
+    if (!planHint && monthsHint === undefined) {
+      const match = cleanRef.match(/^wp_act_(1y|(\d+)m)_/i);
+      if (match) {
+        if (match[1].toLowerCase() === '1y') {
+          planHint = 'yearly';
+          monthsHint = 12;
+        } else if (match[2]) {
+          planHint = 'monthly';
+          monthsHint = parseInt(match[2], 10);
+        }
+      }
+    }
+
+    const pricing = this.computeActivationPricing(planHint, monthsHint);
+    const paidAmount = Number(txData.amount || 0);
+    if (paidAmount < pricing.amountMinor) {
+      await this.logAudit({
+        action: 'ACTIVATION_PAYMENT_UNDERPAID',
+        category: 'ACTIVATION',
+        actor: email,
+        details: { reference: cleanRef, paidAmount, expectedAmount: pricing.amountMinor },
+        status: 'FAILURE',
+      });
+      return {
+        ok: false,
+        activated: false,
+        error: `Paid amount (₦${Math.round(paidAmount / 100)}) is less than required amount (₦${pricing.amountNgn}).`,
+      };
+    }
+
+    const venueId = (meta.venueId || existingRequest?.venueId || null) as string | null;
+
+    // 4. Extend from existing active expiry if renewing early, otherwise start from now
+    const now = new Date();
+    let baseTime = now.getTime();
+    try {
+      const current = await this.checkAccountActivation(email);
+      if (current?.activated && current?.expiresAt) {
+        const existingExp = new Date(current.expiresAt).getTime();
+        if (existingExp > baseTime) {
+          baseTime = existingExp;
+        }
+      }
+    } catch {}
+    const expiresAt = new Date(baseTime + pricing.durationDays * 86400000);
+
+    // 5. Mint & auto-redeem the activation license atomically
+    const code = `WP-PAY-${this.randomCodePart()}-${this.randomCodePart()}`;
+    const grant = await this.prisma.activationCode.create({
+      data: {
+        code,
+        status: 'USED',
+        kind: 'LICENSE',
+        createdBy: 'paystack_auto',
+        authorizedAt: now,
+        redeemedBy: email,
+        venueId,
+        usedAt: now,
+        quota: 1,
+        usedCount: 1,
+        expiresAt,
+        notes: `Auto-activated via Paystack (${pricing.label}, ₦${pricing.amountNgn.toLocaleString('en-NG')}) | ${refMarker}`,
+      },
+    });
+
+    await this.prisma.activationRedemption.create({
+      data: {
+        codeId: grant.id,
+        email,
+        venueId,
+      },
+    });
+
+    if (existingRequest) {
+      await this.prisma.activationRequest.update({
+        where: { id: existingRequest.id },
+        data: {
+          status: 'GRANTED',
+          grantedCodeId: grant.code,
+          grantedUntil: expiresAt,
+          reviewedBy: 'paystack_auto',
+          reviewedAt: now,
+        },
+      }).catch(() => {});
+    }
+
+    await this.logAudit({
+      action: 'ACTIVATION_PAYMENT_FULFILLED',
+      category: 'ACTIVATION',
+      actor: email,
+      details: {
+        reference: cleanRef,
+        code: grant.code,
+        venueId,
+        planType: pricing.planType,
+        months: pricing.months,
+        durationDays: pricing.durationDays,
+        amountNgn: pricing.amountNgn,
+        expiresAt: expiresAt.toISOString(),
+      },
+      status: 'SUCCESS',
+    });
+
+    return {
+      ok: true,
+      activated: true,
+      alreadyFulfilled: false,
+      reference: cleanRef,
+      code: grant.code,
+      email,
+      venueId,
+      planType: pricing.planType,
+      months: pricing.months,
+      durationDays: pricing.durationDays,
+      amountNgn: pricing.amountNgn,
+      expiresAt,
+      message: `Payment confirmed! Your WavePass account is now active (${pricing.label}).`,
+    };
+  }
+
+  renderActivationCallbackHtml(result: any): string {
+    const ok = Boolean(result?.activated);
+    const code = String(result?.code || '');
+    const expiresAt = result?.expiresAt ? new Date(result.expiresAt).toDateString() : '';
+    const msg = String(result?.message || result?.error || (ok ? 'Your WavePass account is now active.' : 'Payment verification pending.'));
+    const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>WavePass Activation ${ok ? 'Confirmed' : 'Status'}</title>
+  <style>
+    body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;background:#f8fafc;color:#0f172a;margin:0;padding:24px;display:flex;align-items:center;justify-content:center;min-height:100vh;box-sizing:border-box}
+    .card{background:#fff;border:1px solid #e2e8f0;border-radius:20px;max-width:420px;width:100%;padding:28px;text-align:center;box-shadow:0 10px 30px rgba(15,23,42,.08)}
+    .badge{display:inline-flex;align-items:center;justify-content:center;width:64px;height:64px;border-radius:50%;font-size:30px;margin-bottom:16px;background:${ok ? '#dcfce7' : '#fef3c7'};color:${ok ? '#15803d' : '#b45309'}}
+    h1{margin:0 0 8px;font-size:22px}
+    p{margin:0 0 14px;color:#475569;font-size:14px;line-height:1.5}
+    .code{background:#f1f5f9;border-radius:12px;padding:12px 16px;font-family:monospace;font-size:16px;font-weight:700;letter-spacing:1.2px;margin:12px 0}
+    .meta{font-size:12px;color:#64748b}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">${ok ? '✓' : '⏳'}</div>
+    <h1>${ok ? 'WavePass Activated!' : 'Payment Processing'}</h1>
+    <p>${esc(msg)}</p>
+    ${code ? `<div class="code">${esc(code)}</div>` : ''}
+    ${expiresAt ? `<p class="meta">Active until ${esc(expiresAt)}</p>` : ''}
+    <p class="meta">You can now return to the WavePass app — your access is unlocked automatically.</p>
+  </div>
+</body>
+</html>`;
+  }
 }

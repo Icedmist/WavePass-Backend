@@ -115,4 +115,44 @@ describe('Paystack webhook controller idempotency', () => {
     expect(res).toMatchObject({ reference: 'wp_old_ref', alreadyFulfilled: true });
     expect(paystack.initializeTransaction).not.toHaveBeenCalled();
   });
+
+  it('automatically fulfills activation license payments on charge.success webhook', async () => {
+    const prisma: any = {
+      webhookEvent: {
+        findUnique: vi.fn(async () => null),
+        create: vi.fn(async () => ({})),
+        update: vi.fn(async () => ({})),
+      },
+    };
+    const queue: any = { enqueue: vi.fn(async () => ({})) };
+    const admin: any = {
+      verifyAndFulfillActivationPayment: vi.fn(async () => ({
+        ok: true,
+        activated: true,
+        code: 'WP-PAY-ABCD-1234',
+      })),
+    };
+    const paystack = new PaystackService();
+    const controller = new PaystackController(paystack, prisma, queue, admin);
+
+    const secret = process.env.PAYSTACK_SECRET_KEY as string;
+    const body = {
+      event: 'charge.success',
+      data: {
+        reference: 'wp_act_1y_123456_abc',
+        id: 99,
+        status: 'success',
+        amount: 7000000,
+        metadata: { type: 'activation_license', email: 'owner@venue.com', planType: 'yearly', months: 12 },
+      },
+    };
+    const raw = Buffer.from(JSON.stringify(body));
+    const sig = createHmac('sha512', secret).update(raw).digest('hex');
+
+    const res: any = await controller.webhook(sig, { rawBody: raw } as any, body);
+    expect(res.received).toBe(true);
+    expect(res.activation?.activated).toBe(true);
+    expect(admin.verifyAndFulfillActivationPayment).toHaveBeenCalledWith('wp_act_1y_123456_abc', body.data);
+    expect(queue.enqueue).not.toHaveBeenCalled();
+  });
 });
