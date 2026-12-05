@@ -178,4 +178,23 @@ export class PortalController {
       routerId,
     });
   }
+
+  @Throttle({ portal: { ttl: 60000, limit: 30 } })
+  @Post('voucher-expire')
+  recordVoucherExpiry(
+    @Body() body: { code: string; reason?: string; venueId?: string; venueSlug?: string },
+  ) {
+    return this.portal.recordVoucherExpiry(body);
+  }
+
+  @Throttle({ portal: { ttl: 60000, limit: 30 } })
+  @Get('voucher-expire')
+  recordVoucherExpiryGet(
+    @Query('code') code?: string,
+    @Query('reason') reason?: string,
+    @Query('venueId') venueId?: string,
+    @Query('venueSlug') venueSlug?: string,
+  ) {
+    return this.portal.recordVoucherExpiry({ code: code || '', reason, venueId, venueSlug });
+  }
 }

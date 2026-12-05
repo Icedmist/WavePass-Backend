@@ -5,6 +5,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { JwtModule } from '@nestjs/jwt';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { PrismaService } from './common/prisma.service';
+import { EmailService } from './common/email.service';
 
 import { PaystackController } from './modules/paystack/paystack.controller';
 import { PaystackService } from './modules/paystack/paystack.service';
@@ -110,6 +111,7 @@ import { AppReleaseService } from './modules/app/app-release.service';
       useClass: ThrottlerGuard,
     },
     PrismaService,
+    EmailService,
     PaystackService,
     OrdersService,
     VouchersService,

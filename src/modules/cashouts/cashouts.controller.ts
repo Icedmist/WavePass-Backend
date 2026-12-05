@@ -1,9 +1,13 @@
-import { Body, Controller, Get, Param, Post, Query, ValidationPipe } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Query, UseGuards, ValidationPipe } from '@nestjs/common';
 import { CashoutsService } from './cashouts.service';
 import { RequestCashoutDto } from './dto/request-cashout.dto';
 import { ConfirmCashoutDto } from './dto/confirm-cashout.dto';
 import { RegisterBankAccountDto } from './dto/register-bank-account.dto';
+import { VenueAuthGuard } from '../virtual-accounts/venue-auth.guard';
+import { RequireVenueRoles } from '../virtual-accounts/venue-roles.decorator';
 
+@UseGuards(VenueAuthGuard)
+@RequireVenueRoles('Owner', 'Admin')
 @Controller('cashouts')
 export class CashoutsController {
   constructor(private readonly cashouts: CashoutsService) {}

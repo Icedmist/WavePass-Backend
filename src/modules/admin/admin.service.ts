@@ -1,5 +1,6 @@
-import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Optional } from '@nestjs/common';
 import { PrismaService } from '../../common/prisma.service';
+import { EmailService } from '../../common/email.service';
 import { PaystackService } from '../paystack/paystack.service';
 import { MikrotikProvisioningQueue } from '../mikrotik/mikrotik-provisioning.queue';
 import { MikrotikAdapter } from '../mikrotik/mikrotik.adapter';
@@ -20,6 +21,7 @@ export class AdminService implements OnModuleInit, OnModuleDestroy {
     private readonly cashouts?: CashoutsService,
     private readonly notifications?: NotificationsService,
     private readonly mikrotik?: MikrotikAdapter,
+    @Optional() private readonly emailService?: EmailService,
   ) {}
 
   private routerCredentials() {
@@ -1758,6 +1760,42 @@ export class AdminService implements OnModuleInit, OnModuleDestroy {
       status: 'SUCCESS',
     });
 
+    // Dispatch automated email receipt + in-app notification (best-effort)
+    let receiptEmailSent = false;
+    try {
+      if (this.emailService) {
+        const emailRes = await this.emailService.sendActivationReceipt({
+          to: email,
+          code: grant.code,
+          planLabel: pricing.label,
+          amountNgn: pricing.amountNgn,
+          durationDays: pricing.durationDays,
+          expiresAt,
+          reference: cleanRef,
+          venueName: meta.venueName || existingRequest?.venueName || null,
+        });
+        receiptEmailSent = emailRes.sent;
+      }
+    } catch (_) {}
+
+    if (venueId) {
+      try {
+        const db = this.prisma as any;
+        if (db.notification) {
+          await db.notification.create({
+            data: {
+              venueId,
+              type: 'PAYMENT',
+              title: `Activation Renewed — ₦${pricing.amountNgn.toLocaleString('en-NG')}`,
+              body: `${pricing.label} confirmed (${grant.code}). Active until ${expiresAt.toDateString()}.`,
+              amountMinor: pricing.amountMinor,
+              reference: cleanRef,
+            },
+          });
+        }
+      } catch (_) {}
+    }
+
     return {
       ok: true,
       activated: true,
@@ -1771,6 +1809,7 @@ export class AdminService implements OnModuleInit, OnModuleDestroy {
       durationDays: pricing.durationDays,
       amountNgn: pricing.amountNgn,
       expiresAt,
+      receiptEmailSent,
       message: `Payment confirmed! Your WavePass account is now active (${pricing.label}).`,
     };
   }
