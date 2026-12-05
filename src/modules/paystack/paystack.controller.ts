@@ -128,11 +128,16 @@ export class PaystackController {
       // when the first delivery arrived and enqueue threw), re-enqueue now.
       // jobId = reference makes this a safe no-op when already queued/done.
       if (body?.event === 'charge.success' && body?.data?.reference) {
+        const ref = String(body.data.reference);
+        if (ref.startsWith('wp_act_') || body?.data?.metadata?.type === 'activation_license') {
+          const result = await this.admin?.verifyAndFulfillActivationPayment(ref, body.data);
+          return { received: true, duplicate: true, activation: result };
+        }
         const payment = await this.prisma.payment.findUnique({
-          where: { providerReference: body.data.reference },
+          where: { providerReference: ref },
         });
         if (payment && payment.status !== 'FULFILLED') {
-          await this.fulfilmentQueue.enqueue({ reference: body.data.reference });
+          await this.fulfilmentQueue.enqueue({ reference: ref });
           await this.prisma.webhookEvent.update({
             where: { eventKey },
             data: { status: 'requeued' },
@@ -173,7 +178,16 @@ export class PaystackController {
     });
 
     if (body?.event === 'charge.success') {
-      await this.fulfilmentQueue.enqueue({ reference: body.data.reference });
+      const ref = String(body?.data?.reference || '');
+      if (ref.startsWith('wp_act_') || body?.data?.metadata?.type === 'activation_license') {
+        const activation = await this.admin?.verifyAndFulfillActivationPayment(ref, body.data);
+        await this.prisma.webhookEvent.update({
+          where: { eventKey },
+          data: { status: activation?.activated ? 'processed' : 'pending' },
+        }).catch(() => {});
+        return { received: true, activation };
+      }
+      await this.fulfilmentQueue.enqueue({ reference: ref });
     }
 
     // Reversals (refunds, disputes): revoke unused access, flag consumed ones.

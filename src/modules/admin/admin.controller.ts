@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Header, Param, Post, Query, UseGuards } from '@nestjs/common';
 import { Throttle } from '@nestjs/throttler';
 import { AdminService } from './admin.service';
 import { AdminAuthService } from './admin-auth.service';
@@ -198,6 +198,52 @@ export class AdminController {
   @Post('activation-requests/:id/reject')
   rejectActivationRequest(@Param('id') id: string, @Body() body: { reviewedBy?: string; reviewNote?: string }) {
     return this.admin.rejectActivationRequest(id, body);
+  }
+
+  // ── Automatic Paystack Activation Payments ───────────────────────────────
+
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
+  @Get('activation-payments/pricing')
+  getActivationPricing() {
+    return this.admin.getActivationPricing();
+  }
+
+  @Post('activation-payments/initialize')
+  initializeActivationPayment(
+    @Body()
+    body: {
+      email: string;
+      plan?: 'monthly' | 'yearly';
+      months?: number;
+      venueId?: string;
+      venueName?: string;
+      name?: string;
+      phone?: string;
+      callbackUrl?: string;
+    },
+  ) {
+    return this.admin.initializeActivationPayment(body);
+  }
+
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
+  @Post('activation-payments/verify')
+  verifyActivationPayment(@Body() body: { reference: string }) {
+    return this.admin.verifyAndFulfillActivationPayment(body.reference);
+  }
+
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
+  @Get('activation-payments/verify/:reference')
+  verifyActivationPaymentByParam(@Param('reference') reference: string) {
+    return this.admin.verifyAndFulfillActivationPayment(reference);
+  }
+
+  @Throttle({ default: { ttl: 60000, limit: 60 } })
+  @Get('activation-payments/callback')
+  @Header('Content-Type', 'text/html')
+  async activationPaymentCallback(@Query('reference') reference?: string, @Query('trxref') trxref?: string) {
+    const ref = reference || trxref || '';
+    const result = await this.admin.verifyAndFulfillActivationPayment(ref);
+    return this.admin.renderActivationCallbackHtml(result);
   }
 }
 

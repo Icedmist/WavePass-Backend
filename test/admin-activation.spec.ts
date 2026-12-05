@@ -328,3 +328,193 @@ describe('AdminService Activation Requests', () => {
     expect(rejected.request.status).toBe('REJECTED');
   });
 });
+
+describe('AdminService Automatic Paystack Activation Payments (₦70k/yr, ₦7k/mo)', () => {
+  function mockActivationPayPrisma() {
+    const codes = new Map<string, any>();
+    const ledger: any[] = [];
+    const requests: any[] = [];
+    return {
+      codes,
+      ledger,
+      requests,
+      activationCode: {
+        create: vi.fn(async ({ data }: any) => {
+          const row = { id: `ac-${codes.size + 1}`, createdAt: new Date(), ...data };
+          codes.set(row.code, row);
+          return row;
+        }),
+        findFirst: vi.fn(async ({ where }: any) => {
+          for (const row of codes.values()) {
+            if (where?.notes?.contains && !String(row.notes || '').includes(where.notes.contains)) continue;
+            if (where?.status && row.status !== where.status) continue;
+            if (where?.redeemedBy && row.redeemedBy !== where.redeemedBy) continue;
+            return row;
+          }
+          return null;
+        }),
+        updateMany: vi.fn(async () => ({ count: 0 })),
+      },
+      activationRedemption: {
+        create: vi.fn(async ({ data }: any) => {
+          const row = { id: `ar-${ledger.length + 1}`, redeemedAt: new Date(), ...data };
+          ledger.push(row);
+          return row;
+        }),
+        findFirst: vi.fn(async ({ where }: any) => {
+          const matches = ledger.filter((l) => !where?.email || l.email === where.email);
+          if (!matches.length) return null;
+          const latest = matches[matches.length - 1];
+          const code = [...codes.values()].find((r) => r.id === latest.codeId) || null;
+          return { ...latest, code };
+        }),
+      },
+      activationRequest: {
+        create: vi.fn(async ({ data }: any) => {
+          const row = { id: `req-${requests.length + 1}`, createdAt: new Date(), status: 'PENDING', ...data };
+          requests.push(row);
+          return row;
+        }),
+        findFirst: vi.fn(async ({ where }: any) => {
+          return requests.find((r) => {
+            if (where?.reviewNote?.contains) {
+              return String(r.reviewNote || '').includes(where.reviewNote.contains);
+            }
+            return true;
+          }) || null;
+        }),
+        update: vi.fn(async ({ where, data }: any) => {
+          const idx = requests.findIndex((r) => r.id === where.id);
+          if (idx >= 0) {
+            requests[idx] = { ...requests[idx], ...data };
+            return requests[idx];
+          }
+          return null;
+        }),
+      },
+    } as any;
+  }
+
+  it('computes server-locked pricing: ₦70,000 yearly and ₦7,000/month for < 1 year', () => {
+    const prisma = mockActivationPayPrisma();
+    const svc = new AdminService(prisma, { isMock: () => false } as any, {} as any, {} as any);
+
+    const yearly = svc.computeActivationPricing('yearly');
+    expect(yearly.amountNgn).toBe(70000);
+    expect(yearly.amountMinor).toBe(7000000);
+    expect(yearly.durationDays).toBe(365);
+    expect(yearly.savingsNgn).toBe(14000);
+
+    const twelveMonths = svc.computeActivationPricing('monthly', 12);
+    expect(twelveMonths.planType).toBe('yearly');
+    expect(twelveMonths.amountNgn).toBe(70000);
+
+    const oneMonth = svc.computeActivationPricing('monthly', 1);
+    expect(oneMonth.amountNgn).toBe(7000);
+    expect(oneMonth.amountMinor).toBe(700000);
+    expect(oneMonth.durationDays).toBe(30);
+
+    const threeMonths = svc.computeActivationPricing('monthly', 3);
+    expect(threeMonths.amountNgn).toBe(21000);
+    expect(threeMonths.amountMinor).toBe(2100000);
+    expect(threeMonths.durationDays).toBe(90);
+  });
+
+  it('initializes Paystack checkout and automatically grants account access on verification (idempotently)', async () => {
+    const prisma = mockActivationPayPrisma();
+    const paystack = {
+      isMock: () => false,
+      initializeTransaction: vi.fn(async (params: any) => ({
+        status: true,
+        data: {
+          authorization_url: `https://checkout.paystack.com/${params.reference}`,
+          access_code: 'acc_123',
+        },
+      })),
+      verifyTransaction: vi.fn(async (reference: string) => ({
+        status: true,
+        data: {
+          status: 'success',
+          reference,
+          amount: 7000000,
+          currency: 'NGN',
+          customer: { email: 'venueowner@example.com' },
+          metadata: {
+            type: 'activation_license',
+            email: 'venueowner@example.com',
+            planType: 'yearly',
+            months: 12,
+            durationDays: 365,
+          },
+        },
+      })),
+    };
+
+    const svc = new AdminService(prisma, paystack as any, {} as any, {} as any);
+
+    // 1. Initialize 1-year checkout (₦70,000)
+    const init: any = await svc.initializeActivationPayment({
+      email: 'venueowner@example.com',
+      plan: 'yearly',
+      venueName: 'Wave Cafe',
+    });
+    expect(init.ok).toBe(true);
+    expect(init.amountNgn).toBe(70000);
+    expect(init.reference).toMatch(/^wp_act_1y_/);
+    expect(init.authorizationUrl).toContain('checkout.paystack.com');
+    expect(paystack.initializeTransaction).toHaveBeenCalledWith(
+      expect.objectContaining({ amountMinor: 7000000, email: 'venueowner@example.com' }),
+    );
+
+    // Before payment verification, account is NOT activated
+    expect((await svc.checkAccountActivation('venueowner@example.com')).activated).toBe(false);
+
+    // 2. Verify payment -> automatically grants license & unlocks account
+    const verified: any = await svc.verifyAndFulfillActivationPayment(init.reference);
+    expect(verified.ok).toBe(true);
+    expect(verified.activated).toBe(true);
+    expect(verified.code).toMatch(/^WP-PAY-/);
+    expect(verified.durationDays).toBe(365);
+
+    // Account is immediately active!
+    const check = await svc.checkAccountActivation('venueowner@example.com');
+    expect(check.activated).toBe(true);
+    expect(check.code).toBe(verified.code);
+
+    // 3. Re-verifying same reference is idempotent and does not mint a duplicate code
+    const repeat: any = await svc.verifyAndFulfillActivationPayment(init.reference);
+    expect(repeat.ok).toBe(true);
+    expect(repeat.activated).toBe(true);
+    expect(repeat.alreadyFulfilled).toBe(true);
+    expect(repeat.code).toBe(verified.code);
+    expect(prisma.codes.size).toBe(1);
+  });
+
+  it('rejects underpaid Paystack activation transaction', async () => {
+    const prisma = mockActivationPayPrisma();
+    const paystack = {
+      isMock: () => false,
+      verifyTransaction: vi.fn(async (reference: string) => ({
+        status: true,
+        data: {
+          status: 'success',
+          reference,
+          amount: 100000, // ₦1,000 instead of ₦21,000 for 3 months
+          currency: 'NGN',
+          metadata: {
+            type: 'activation_license',
+            email: 'cheater@example.com',
+            planType: 'monthly',
+            months: 3,
+          },
+        },
+      })),
+    };
+
+    const svc = new AdminService(prisma, paystack as any, {} as any, {} as any);
+    const res: any = await svc.verifyAndFulfillActivationPayment('wp_act_3m_test_underpaid');
+    expect(res.ok).toBe(false);
+    expect(res.activated).toBe(false);
+    expect(prisma.codes.size).toBe(0);
+  });
+});
