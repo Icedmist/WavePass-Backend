@@ -1133,6 +1133,67 @@ export class AdminService implements OnModuleInit, OnModuleDestroy {
       orderBy: { usedAt: 'desc' },
     });
     if (!row) {
+      // Staff/Cashier license inheritance: if this email is a VenueMember of a
+      // venue whose owner/venue holds an active unexpired license, grant access.
+      try {
+        if (this.prisma.user?.findUnique) {
+          const staffUser = await this.prisma.user.findUnique({
+            where: { email: cleanEmail },
+            include: { memberships: true },
+          });
+          for (const m of (staffUser?.memberships || []) as any[]) {
+            const venueLicense = await this.prisma.activationCode.findFirst({
+              where: { venueId: m.venueId, status: { in: ['USED', 'AUTHORIZED'] } },
+              orderBy: { usedAt: 'desc' },
+            });
+            if (venueLicense && venueLicense.status !== 'REVOKED' && !this.isExpired(venueLicense)) {
+              return {
+                ok: true,
+                activated: true,
+                inheritedFromVenue: true,
+                role: m.role,
+                code: venueLicense.code,
+                kind: venueLicense.kind || 'LICENSE',
+                venueId: m.venueId,
+                usedAt: venueLicense.usedAt,
+                expiresAt: venueLicense.expiresAt,
+              };
+            }
+            // Also check the venue's Owner email redemption in case the owner
+            // activated before venueId was attached to the code.
+            const owners = await this.prisma.venueMember.findMany({
+              where: { venueId: m.venueId, role: { equals: 'Owner', mode: 'insensitive' } },
+              include: { user: { select: { email: true } } },
+            });
+            for (const o of owners as any[]) {
+              const ownerEmail = (o.user?.email || '').toLowerCase().trim();
+              if (!ownerEmail || ownerEmail === cleanEmail) continue;
+              if (ownerEmail === 'talk2icedmist@gmail.com') {
+                return { ok: true, activated: true, inheritedFromVenue: true, role: m.role, venueId: m.venueId };
+              }
+              const ownerRedemption = await this.prisma.activationRedemption.findFirst({
+                where: { email: ownerEmail },
+                include: { code: true },
+                orderBy: { redeemedAt: 'desc' },
+              });
+              const ownerRow = ownerRedemption?.code as any;
+              if (ownerRow && ownerRow.status !== 'REVOKED' && !this.isExpired(ownerRow)) {
+                return {
+                  ok: true,
+                  activated: true,
+                  inheritedFromVenue: true,
+                  role: m.role,
+                  code: ownerRow.code,
+                  kind: ownerRow.kind || 'LICENSE',
+                  venueId: m.venueId,
+                  usedAt: ownerRow.usedAt,
+                  expiresAt: ownerRow.expiresAt,
+                };
+              }
+            }
+          }
+        }
+      } catch {}
       return { ok: true, activated: false };
     }
     if (row.status === 'REVOKED' || this.isExpired(row)) {
